@@ -14,6 +14,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 inferenceSection
+                qwen4Section
                 promptSection
                 accountSection
                 speechSection
@@ -27,7 +28,12 @@ struct SettingsView: View {
         Section {
             Picker("Context length", selection: $settings.contextSize) {
                 ForEach(AppSettings.contextChoices, id: \.self) { size in
-                    Text("\(size)").tag(size)
+                    Text(size >= 1024 ? "\(size / 1024)k (\(size))" : "\(size)").tag(size)
+                }
+            }
+            Picker("KV cache quant", selection: $settings.kvCacheType) {
+                ForEach(AppSettings.kvCacheChoices, id: \.id) { choice in
+                    Text(choice.label).tag(choice.id)
                 }
             }
             Stepper("Max tokens: \(settings.maxTokens)",
@@ -49,6 +55,31 @@ struct SettingsView: View {
                 .foregroundStyle(.secondary)
         } header: {
             Text("Inference")
+        }
+    }
+
+    private var qwen4Section: some View {
+        Section {
+            Button("Apply Qwen4 8GB iPad Preset") {
+                settings.applyQwen4iPadSafePreset()
+            }
+            .font(.callout.weight(.semibold))
+            Picker("MoE expert cache", selection: $settings.moeCacheMB) {
+                ForEach(AppSettings.moeCacheChoices, id: \.mb) { choice in
+                    Text(choice.label).tag(choice.mb)
+                }
+            }
+            Toggle("Lazy mmap (PLE on demand)", isOn: $settings.lazyMode)
+            Toggle("Pin PLE table to CPU", isOn: $settings.pleOnCpu)
+            Toggle("Load MTP head (+2B RAM)", isOn: $settings.loadMtp)
+            Stepper("Auto-compact: \(settings.autoCompactPct)%",
+                    value: $settings.autoCompactPct, in: 40...95, step: 5)
+            Toggle("Silent audio keep-alive (opt-in)", isOn: $settings.keepAliveAudio)
+        } header: {
+            Text("Qwen4 & Background")
+        } footer: {
+            Text("Lazy mmap + PLE on CPU keeps Qwen4's 11.5–20+ GB n-gram table on flash. Live Activities show status only — they do not prevent iPadOS suspension or Jetsam; silent audio keep-alive is opt-in and subject to thermal/RAM limits.")
+                .font(.footnote)
         }
     }
 

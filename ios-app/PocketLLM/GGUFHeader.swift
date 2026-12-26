@@ -36,19 +36,20 @@ enum GGUFHeader {
     }
 
     /// Detects split GGUF shard filenames (`<prefix>-00001-of-00002.gguf`).
-    static func parseSplitShard(name: String) -> (index: Int, total: Int)? {
-        let pattern = "-(\\d{5})-of-(\\d{5})\\.gguf$"
+    static func parseSplitShard(name: String) -> (prefix: String, index: Int, total: Int)? {
+        let pattern = "^(.+)-(\\d{5})-of-(\\d{5})\\.gguf$"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
             return nil
         }
         let ns = name as NSString
         guard let match = regex.firstMatch(in: name, range: NSRange(location: 0, length: ns.length)),
-              let idx = Int(ns.substring(with: match.range(at: 1))),
-              let total = Int(ns.substring(with: match.range(at: 2))),
+              let idx = Int(ns.substring(with: match.range(at: 2))),
+              let total = Int(ns.substring(with: match.range(at: 3))),
               total > 1 else {
             return nil
         }
-        return (idx, total)
+        let prefix = ns.substring(with: match.range(at: 1))
+        return (prefix, idx, total)
     }
 
     private enum ValueType: UInt32 {
