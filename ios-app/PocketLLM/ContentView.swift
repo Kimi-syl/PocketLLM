@@ -28,14 +28,11 @@ struct ContentView: View {
             ImageGenView()
                 .tag(5)
                 .tabItem { Label("Images", systemImage: "photo") }
-            VideoGenView()
-                .tag(6)
-                .tabItem { Label("Video", systemImage: "film") }
             GalleryView()
-                .tag(7)
+                .tag(6)
                 .tabItem { Label("Gallery", systemImage: "photo.on.rectangle.angled") }
             LogView()
-                .tag(8)
+                .tag(7)
                 .tabItem { Label("Logs", systemImage: "doc.text.magnifyingglass") }
         }
         // Load the speech model once, at launch: the first load compiles the
