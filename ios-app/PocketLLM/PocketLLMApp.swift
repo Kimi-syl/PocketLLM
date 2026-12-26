@@ -13,14 +13,29 @@ struct PocketLLMApp: App {
     /// and ~10 s to compile the first time, so it must not be re-created per view.
     /// It falls back to the system voice when the Phonon package is absent.
     @StateObject private var speech = PhononTTSEngine()
+    @State private var selectedTab = 0
+
+    init() {
+        AgentBackgroundCoordinator.shared.registerBackgroundTasks()
+    }
 
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            ContentView(selectedTab: $selectedTab)
                 .environmentObject(store)
                 .environmentObject(settings)
                 .environmentObject(gallery)
                 .environmentObject(speech)
+                .onOpenURL { url in
+                    // Deep link from Live Activity: pocketllm://agent?session=<id>
+                    guard url.scheme == "pocketllm", url.host == "agent" else { return }
+                    selectedTab = 3
+                    if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                       let sid = comps.queryItems?.first(where: { $0.name == "session" })?.value,
+                       !sid.isEmpty, sid != "pending" {
+                        KimiAgentEngine.shared.openDeepLink(sessionId: sid)
+                    }
+                }
         }
     }
 }

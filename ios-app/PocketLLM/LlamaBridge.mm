@@ -119,6 +119,14 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
     llama_context *_ctx;
     mtmd_context *_vision;
     NSInteger _lastVisionTokens;
+    std::vector<llama_token> _lastTokens;
+    int32_t _lastCachedTokens;
+    NSString *_kvCacheLabel;
+    NSString *_modelArchitecture;
+    BOOL _isQwen4;
+    int32_t _activeMoeCacheMB;
+    BOOL _activeLazyMode;
+    BOOL _lastContextOverflow;
     std::atomic<bool> _stopGen;
     std::mutex _busy;
 }
@@ -134,6 +142,46 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
                                    threads:(int)threads
                                 nGpuLayers:(int32_t)nGpuLayers
                                      error:(NSError **)error {
+    return [self initWithModelPath:path
+                       contextSize:contextSize
+                         batchSize:batchSize
+                           threads:threads
+                        nGpuLayers:nGpuLayers
+                       kvCacheType:1
+                             error:error];
+}
+
+- (nullable instancetype)initWithModelPath:(NSString *)path
+                               contextSize:(int32_t)contextSize
+                                 batchSize:(int32_t)batchSize
+                                   threads:(int)threads
+                                nGpuLayers:(int32_t)nGpuLayers
+                               kvCacheType:(int32_t)kvCacheType
+                                     error:(NSError **)error {
+    return [self initWithModelPath:path
+                       contextSize:contextSize
+                         batchSize:batchSize
+                           threads:threads
+                        nGpuLayers:nGpuLayers
+                       kvCacheType:kvCacheType
+                          lazyMode:YES
+                          pleOnCpu:YES
+                        moeCacheMB:0
+                           loadMtp:NO
+                             error:error];
+}
+
+- (nullable instancetype)initWithModelPath:(NSString *)path
+                               contextSize:(int32_t)contextSize
+                                 batchSize:(int32_t)batchSize
+                                   threads:(int)threads
+                                nGpuLayers:(int32_t)nGpuLayers
+                               kvCacheType:(int32_t)kvCacheType
+                                  lazyMode:(BOOL)lazyMode
+                                  pleOnCpu:(BOOL)pleOnCpu
+                                moeCacheMB:(int32_t)moeCacheMB
+                                   loadMtp:(BOOL)loadMtp
+                                     error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
 
@@ -144,11 +192,23 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
         return nil;
     }
     llama_model_params mparams = llama_model_default_params();
-    // The caller decides how many layers to offload. A build with no GPU backend
-    // (the simulator slice) cannot honour any of them, so the request is clamped
-    // here rather than at every call site. If Metal is compiled in but cannot
-    // create a device, llama.cpp logs and falls back to CPU on its own - the
-    // model still loads either way.
+    // Always mmap (never mlock on 8 GB iPad). `LLAMA_LAZY_MODE_ON` reads
+    // architecture-marked sparse tensors (like Qwen4's 11.5–20+ GB
+    // `per_layer_token_embd` n-gram/PLE table) row-by-row on demand so the
+    // table never gets pulled resident into unified memory.
+    mparams.load_mode = LLAMA_LOAD_MODE_MMAP;
+    mparams.lazy_mode = lazyMode ? LLAMA_LAZY_MODE_ON : LLAMA_LAZY_MODE_AUTO;
+    mparams.load_mtp = loadMtp ? true : false;
+    _activeLazyMode = lazyMode;
+
+    llama_model_tensor_buft_override pleOverrides[2] = {
+        { "per_layer_token_embd", ggml_backend_cpu_buffer_type() },
+        { nullptr, nullptr },
+    };
+    if (pleOnCpu) {
+        mparams.tensor_buft_overrides = pleOverrides;
+    }
+
     const BOOL gpuAvailable = llama_supports_gpu_offload() ? YES : NO;
     mparams.n_gpu_layers = gpuAvailable ? nGpuLayers : 0;
     _usingGpu = (gpuAvailable && nGpuLayers > 0) ? YES : NO;
@@ -159,13 +219,54 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
         return nil;
     }
 
+    char archBuf[128] = {0};
+    if (llama_model_meta_val_str(_model, "general.architecture", archBuf, sizeof(archBuf)) > 0) {
+        _modelArchitecture = [NSString stringWithUTF8String:archBuf] ?: @"unknown";
+    } else {
+        _modelArchitecture = @"unknown";
+    }
+    NSString *archLower = _modelArchitecture.lowercaseString;
+    _isQwen4 = [archLower containsString:@"qwen4"];
+
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = (uint32_t)contextSize;
     cparams.n_batch = (uint32_t)batchSize;
     cparams.n_ubatch = (uint32_t)batchSize;
     cparams.n_threads = threads;
     cparams.n_threads_batch = threads;
+    cparams.moe_cache_size = (moeCacheMB > 0) ? ((size_t)moeCacheMB * 1024ULL * 1024ULL) : 0;
+    _activeMoeCacheMB = moeCacheMB > 0 ? moeCacheMB : 0;
+
+    // Enable Flash Attention + quantized KV cache (required for V-cache quant).
+    // On Qwen4-35B-A3B at 50k context: F16 ≈ 1.02 GB, Q8_0 ≈ 512 MB, Q4_0 ≈ 256 MB.
+    // Saving ~512-768 MB directly frees RAM for the MoE expert cache on 8 GB iPad.
+    cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+    if (kvCacheType == 2) {
+        cparams.type_k = GGML_TYPE_Q4_0;
+        cparams.type_v = GGML_TYPE_Q4_0;
+        _kvCacheLabel = @"Q4_0";
+    } else if (kvCacheType == 1) {
+        cparams.type_k = GGML_TYPE_Q8_0;
+        cparams.type_v = GGML_TYPE_Q8_0;
+        _kvCacheLabel = @"Q8_0";
+    } else {
+        cparams.type_k = GGML_TYPE_F16;
+        cparams.type_v = GGML_TYPE_F16;
+        _kvCacheLabel = @"F16";
+    }
+
     _ctx = llama_init_from_model(_model, cparams);
+    if (_ctx == nullptr) {
+        // Graceful fallback if the architecture rejects Q4/Q8 V-cache or FA.
+        bridgeLog([NSString stringWithFormat:@"bridge: KV=%@ + FA failed, falling back to F16", _kvCacheLabel]);
+        cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_AUTO;
+        cparams.type_k = GGML_TYPE_F16;
+        cparams.type_v = GGML_TYPE_F16;
+        cparams.moe_cache_size = 0;
+        _activeMoeCacheMB = 0;
+        _kvCacheLabel = @"F16";
+        _ctx = llama_init_from_model(_model, cparams);
+    }
     if (_ctx == nullptr) {
         llama_model_free(_model);
         _model = nullptr;
@@ -173,8 +274,33 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
             userInfo:@{NSLocalizedDescriptionKey: @"failed to create context"}];
         return nil;
     }
+    _lastTokens.clear();
+    _lastCachedTokens = 0;
+    _lastContextOverflow = NO;
+    bridgeLog([NSString stringWithFormat:@"bridge: context ready arch=%@ qwen4=%d ctx=%d kv=%@ lazy=%d ple_cpu=%d moe_cache_mb=%d mtp=%d",
+               _modelArchitecture, (int)_isQwen4, contextSize, _kvCacheLabel,
+               (int)_activeLazyMode, (int)pleOnCpu, _activeMoeCacheMB, (int)loadMtp]);
     return self;
 }
+
+- (void)clearKVCache {
+    std::lock_guard<std::mutex> lock(_busy);
+    if (_ctx) {
+        llama_memory_clear(llama_get_memory(_ctx), true);
+    }
+    _lastTokens.clear();
+    _lastCachedTokens = 0;
+    _lastContextOverflow = NO;
+    bridgeLog(@"bridge: KV cache cleared");
+}
+
+- (int32_t)lastCachedTokens { return _lastCachedTokens; }
+- (NSString *)kvCacheLabel { return _kvCacheLabel ?: @"F16"; }
+- (NSString *)modelArchitecture { return _modelArchitecture ?: @"unknown"; }
+- (BOOL)isQwen4 { return _isQwen4; }
+- (int32_t)activeMoeCacheMB { return _activeMoeCacheMB; }
+- (BOOL)activeLazyMode { return _activeLazyMode; }
+- (BOOL)lastContextOverflow { return _lastContextOverflow; }
 
 - (void)dealloc {
     if (_vision) mtmd_free(_vision);
@@ -289,7 +415,7 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
     }
 
     mtmd_helper_bitmap_wrapper wrap =
-        mtmd_helper_bitmap_init_from_file(_vision, imagePath.UTF8String, false);
+        mtmd_helper_bitmap_init_from_file(_vision, imagePath.UTF8String, false, mtmd_helper_init_opt_default());
     if (wrap.bitmap == nullptr) {
         completion(NO, @"could not decode image");
         return;
@@ -319,6 +445,8 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
     // make the image batch fail to evaluate.
     bridgeLog([NSString stringWithFormat:@"bridge: tokenized chunks=%zu, eval starting", mtmd_input_chunks_size(chunks)]);
     llama_memory_clear(llama_get_memory(_ctx), true);
+    _lastTokens.clear();
+    _lastCachedTokens = 0;
 
     llama_pos n_past = 0;
     const int32_t n_batch = 512;
@@ -378,11 +506,34 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
              topK:(int)topK
           onToken:(void (^)(NSString *))onToken
        completion:(void (^)(int, int, BOOL))completion {
+    [self generate:prompt
+         maxTokens:maxTokens
+       temperature:temperature
+              topP:topP
+              topK:topK
+     allowTruncate:YES
+           onToken:onToken
+        completion:^(int promptTokens, int cachedTokens, int generatedTokens, BOOL stopped, BOOL overflow) {
+        (void)cachedTokens;
+        (void)overflow;
+        if (completion) completion(promptTokens, generatedTokens, stopped);
+    }];
+}
+
+- (void)generate:(NSString *)prompt
+       maxTokens:(int)maxTokens
+      temperature:(float)temperature
+             topP:(float)topP
+             topK:(int)topK
+    allowTruncate:(BOOL)allowTruncate
+          onToken:(void (^)(NSString *))onToken
+       completion:(void (^)(int, int, int, BOOL, BOOL))completion {
     if (!_ctx || !onToken || !completion) return;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        if (!self->_busy.try_lock()) { completion(0, 0, NO); return; }
+        if (!self->_busy.try_lock()) { completion(0, 0, 0, NO, NO); return; }
         struct BusyUnlock { std::mutex &m; ~BusyUnlock() { m.unlock(); } } unlock{self->_busy};
         self->_stopGen.store(false);
+        self->_lastContextOverflow = NO;
 
         const llama_vocab *vocab = llama_model_get_vocab(self->_model);
         const int nCtx = (int)llama_n_ctx(self->_ctx);
@@ -391,13 +542,16 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
         std::vector<llama_token> tokens = tokenize(vocab, text);
         int nPrompt = (int)tokens.size();
         if (nPrompt >= nCtx) {
+            if (!allowTruncate) {
+                self->_lastContextOverflow = YES;
+                self->_lastCachedTokens = 0;
+                completion(nPrompt, 0, 0, NO, YES);
+                return;
+            }
             const int keep = nCtx - 16;
             if (keep <= 0) {
                 nPrompt = 0; // degenerate context; decode check below fails cleanly
             } else {
-                // Preserve the leading BOS token; drop the oldest middle tokens
-                // instead of blindly erasing from the front (which removed BOS
-                // and the system prompt).
                 const size_t start = (!tokens.empty() && tokens.front() == llama_vocab_bos(vocab)) ? 1 : 0;
                 const size_t overflow = tokens.size() - (size_t)keep;
                 if (overflow > 0 && start + overflow < tokens.size()) {
@@ -406,6 +560,31 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
                 nPrompt = (int)tokens.size();
             }
         }
+
+        // Longest-common-prefix KV cache reuse: matches Kimi Harness's
+        // append-only epoch layout so unchanged system prompt + checkpoint +
+        // prior tool turns skip prefill completely.
+        llama_memory_t mem = llama_get_memory(self->_ctx);
+        size_t common = 0;
+        const size_t maxCommon = std::min(self->_lastTokens.size(), tokens.size());
+        while (common < maxCommon && self->_lastTokens[common] == tokens[common]) {
+            common++;
+        }
+        // Always evaluate at least 1 token so logits[-1] is valid for sampling.
+        if (common > 0 && common == tokens.size()) {
+            common--;
+        }
+        if (common > 0) {
+            if (!llama_memory_seq_rm(mem, 0, (llama_pos)common, -1)) {
+                // Recurrent/hybrid layers (e.g. Gated DeltaNet) may reject
+                // partial mid-sequence rollback; fall back cleanly to full eval.
+                llama_memory_clear(mem, true);
+                common = 0;
+            }
+        } else {
+            llama_memory_clear(mem, true);
+        }
+        self->_lastCachedTokens = (int32_t)common;
 
         llama_sampler *sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
         if (temperature <= 0.0f) {
@@ -417,23 +596,24 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
             llama_sampler_chain_add(sampler, llama_sampler_init_dist(0xFFFFFFFFu));
         }
 
-        // Chunked prompt eval: llama.cpp GGML_ASSERTs (process abort) if one
-        // llama_decode carries more than n_batch tokens; agent prompts with the
-        // tool block easily exceed small batch sizes. Last-token-only logits per
-        // chunk leaves exactly what llama_sampler_sample(..., -1) reads.
+        // Chunked prompt eval starting at `common` (only the uncached suffix!).
         const int nBatch = (int)llama_n_batch(self->_ctx);
         bool promptOk = nPrompt > 0;
-        for (int i = 0; promptOk && i < nPrompt; i += nBatch) {
+        for (int i = (int)common; promptOk && i < nPrompt; i += nBatch) {
             const int chunk = std::min(nBatch, nPrompt - i);
             if (llama_decode(self->_ctx, llama_batch_get_one(tokens.data() + i, chunk)) != 0) {
                 promptOk = false;
             }
         }
         if (!promptOk) {
+            llama_memory_clear(mem, true);
+            self->_lastTokens.clear();
+            self->_lastCachedTokens = 0;
             llama_sampler_free(sampler);
-            completion(0, 0, NO);
+            completion(0, 0, 0, NO, NO);
             return;
         }
+        self->_lastTokens = tokens;
 
         std::string pending;
         bool cancelled = false;
@@ -446,12 +626,8 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
 
             llama_token tok = llama_sampler_sample(sampler, self->_ctx, -1);
             if (llama_vocab_is_eog(vocab, tok)) break;
-            // Feed the accepted token back so penalty/mirostat samplers track
-            // state across calls. llama_sampler_sample does NOT do this itself.
             llama_sampler_accept(sampler, tok);
 
-            // Grow the buffer until the piece fits: a fixed 512-byte stack
-            // buffer silently truncates long CJK/emoji/multi-codepoint pieces.
             std::vector<char> pieceBuf(64);
             int nPiece = llama_token_to_piece(vocab, tok, pieceBuf.data(), (int)pieceBuf.size(), 0, true);
             if (nPiece > (int)pieceBuf.size()) {
@@ -477,6 +653,7 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
             if (self->_stopGen.load()) { cancelled = true; break; }
             llama_batch batch = llama_batch_get_one(&tok, 1);
             if (llama_decode(self->_ctx, batch) != 0) break;
+            self->_lastTokens.push_back(tok);
         }
 
         if (!pending.empty() && !cancelled) {
@@ -486,7 +663,7 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
         }
 
         llama_sampler_free(sampler);
-        completion(nPrompt, nGenerated, cancelled);
+        completion(nPrompt, (int)common, nGenerated, cancelled, NO);
     });
 }
 

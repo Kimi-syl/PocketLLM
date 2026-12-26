@@ -28,6 +28,27 @@ enum GGUFHeader {
         var tensorRanks: [UInt32] = []
         /// Highest tensor rank seen in the sample; 0 when nothing was sampled.
         var maxTensorRank: UInt32 { tensorRanks.max() ?? 0 }
+        /// True when `general.architecture` indicates a Qwen4 / Qwen4exp MoE+PLE model.
+        var isQwen4: Bool {
+            guard let arch = architecture?.lowercased() else { return false }
+            return arch.contains("qwen4")
+        }
+    }
+
+    /// Detects split GGUF shard filenames (`<prefix>-00001-of-00002.gguf`).
+    static func parseSplitShard(name: String) -> (index: Int, total: Int)? {
+        let pattern = "-(\\d{5})-of-(\\d{5})\\.gguf$"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
+            return nil
+        }
+        let ns = name as NSString
+        guard let match = regex.firstMatch(in: name, range: NSRange(location: 0, length: ns.length)),
+              let idx = Int(ns.substring(with: match.range(at: 1))),
+              let total = Int(ns.substring(with: match.range(at: 2))),
+              total > 1 else {
+            return nil
+        }
+        return (idx, total)
     }
 
     private enum ValueType: UInt32 {

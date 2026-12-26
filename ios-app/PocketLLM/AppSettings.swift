@@ -11,11 +11,34 @@ final class AppSettings: ObservableObject {
     static let shared = AppSettings()
 
     /// Context sizes offered as presets rather than a free number: the KV cache
-    /// grows with the context, and on a phone that is the first thing to get the
-    /// app killed for memory.
-    static let contextChoices = [1024, 2048, 4096, 8192, 16384]
+    /// grows with the context, and on an iPad that is the first thing to get the
+    /// app killed for memory. Pair 32k–65k presets with Q8_0 or Q4_0 KV cache.
+    static let contextChoices = [1024, 2048, 4096, 8192, 16384, 32768, 49152, 65536]
+
+    /// KV cache quantization presets matching LlamaBridge: 0=F16, 1=Q8_0, 2=Q4_0.
+    static let kvCacheChoices: [(id: Int, label: String)] = [
+        (2, "Q4_0 (~256 MB @ 50k)"),
+        (1, "Q8_0 (~512 MB @ 50k)"),
+        (0, "F16 (~1.02 GB @ 50k)"),
+    ]
+
+    /// MoE expert cache presets in MiB (0 = default/disabled).
+    static let moeCacheChoices: [(mb: Int, label: String)] = [
+        (0, "Auto / Off"),
+        (512, "512 MB"),
+        (1024, "1 GB"),
+        (1536, "1.5 GB (8 GB iPad)"),
+        (2048, "2 GB (12–16 GB)"),
+    ]
 
     @Published var contextSize: Int
+    @Published var kvCacheType: Int
+    @Published var autoCompactPct: Int
+    @Published var lazyMode: Bool
+    @Published var pleOnCpu: Bool
+    @Published var moeCacheMB: Int
+    @Published var loadMtp: Bool
+    @Published var keepAliveAudio: Bool
     @Published var maxTokens: Int
     @Published var temperature: Double
     @Published var topP: Double
@@ -56,6 +79,20 @@ final class AppSettings: ObservableObject {
             topK: Int32(topK))
     }
 
+    /// One-tap profile tuned for Qwen4-35B-A3B on an 8 GB iPad Air M2:
+    /// Q4_0 KV (~256 MB @ 50k), lazy mmap PLE on CPU, 1.5 GB MoE cache, MTP off,
+    /// and 70% soft auto-compact threshold to keep Jetsam headroom.
+    func applyQwen4iPadSafePreset() {
+        contextSize = 49152
+        kvCacheType = 2
+        autoCompactPct = 70
+        lazyMode = true
+        pleOnCpu = true
+        moeCacheMB = 1536
+        loadMtp = false
+        gpuOffload = true
+    }
+
     var trimmedSystemPrompt: String {
         systemPrompt.trimmingCharacters(in: .whitespacesAndNewlines)
     }
@@ -65,6 +102,13 @@ final class AppSettings: ObservableObject {
 
     private enum Key {
         static let contextSize = "settings.contextSize"
+        static let kvCacheType = "settings.kvCacheType"
+        static let autoCompactPct = "settings.autoCompactPct"
+        static let lazyMode = "settings.lazyMode"
+        static let pleOnCpu = "settings.pleOnCpu"
+        static let moeCacheMB = "settings.moeCacheMB"
+        static let loadMtp = "settings.loadMtp"
+        static let keepAliveAudio = "settings.keepAliveAudio"
         static let maxTokens = "settings.maxTokens"
         static let temperature = "settings.temperature"
         static let topP = "settings.topP"
@@ -84,6 +128,13 @@ final class AppSettings: ObservableObject {
         // `object(forKey:)` rather than `integer(forKey:)`: the latter cannot tell
         // "never set" from "set to 0", and 0 is not a sane default for any of these.
         contextSize = defaults.object(forKey: Key.contextSize) as? Int ?? 4096
+        kvCacheType = defaults.object(forKey: Key.kvCacheType) as? Int ?? 1
+        autoCompactPct = defaults.object(forKey: Key.autoCompactPct) as? Int ?? 75
+        lazyMode = defaults.object(forKey: Key.lazyMode) as? Bool ?? true
+        pleOnCpu = defaults.object(forKey: Key.pleOnCpu) as? Bool ?? true
+        moeCacheMB = defaults.object(forKey: Key.moeCacheMB) as? Int ?? 1536
+        loadMtp = defaults.object(forKey: Key.loadMtp) as? Bool ?? false
+        keepAliveAudio = defaults.object(forKey: Key.keepAliveAudio) as? Bool ?? false
         maxTokens = defaults.object(forKey: Key.maxTokens) as? Int ?? 1024
         temperature = defaults.object(forKey: Key.temperature) as? Double ?? 0.8
         topP = defaults.object(forKey: Key.topP) as? Double ?? 0.95
@@ -100,6 +151,13 @@ final class AppSettings: ObservableObject {
         // property-wrapped properties are easy to get subtly wrong, and a
         // publisher per field is unambiguous.
         persist($contextSize, to: Key.contextSize)
+        persist($kvCacheType, to: Key.kvCacheType)
+        persist($autoCompactPct, to: Key.autoCompactPct)
+        persist($lazyMode, to: Key.lazyMode)
+        persist($pleOnCpu, to: Key.pleOnCpu)
+        persist($moeCacheMB, to: Key.moeCacheMB)
+        persist($loadMtp, to: Key.loadMtp)
+        persist($keepAliveAudio, to: Key.keepAliveAudio)
         persist($maxTokens, to: Key.maxTokens)
         persist($temperature, to: Key.temperature)
         persist($topP, to: Key.topP)

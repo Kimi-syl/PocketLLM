@@ -26,7 +26,7 @@ struct ChatView: View {
     @State private var error: String?
     // StateObject, not State: both engines are ObservableObjects whose @Published
     // status the header shows, and @State would never re-render on a change.
-    @StateObject private var engine = LocalEngine()
+    @ObservedObject private var engine = LocalEngine.shared
     @StateObject private var mlx = MLXEngine()
     @State private var showModelPicker = false
 
