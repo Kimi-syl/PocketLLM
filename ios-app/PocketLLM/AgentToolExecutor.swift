@@ -315,7 +315,25 @@ final class AgentToolExecutor {
             )
         }
 
-        let res = miniShell.execute(command)
+        let boxLock = NSLock()
+        var shellRes: POSIXMiniShell.Result?
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let r = self.miniShell.execute(command)
+            boxLock.lock()
+            shellRes = r
+            boxLock.unlock()
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + timeout) == .timedOut {
+            return Outcome(
+                content: "backend: posix-minishell\nexit_code: 124\n[command timed out after \(Int(timeout))s]",
+                isError: true
+            )
+        }
+        boxLock.lock()
+        let res = shellRes ?? POSIXMiniShell.Result(exitCode: 1, stdout: "", stderr: "shell execution failed")
+        boxLock.unlock()
         let combined = res.combinedOutput
         let body = combined.isEmpty ? "(no output)" : combined
         return Outcome(
@@ -332,7 +350,7 @@ final class AgentToolExecutor {
         let timeout = TimeInterval(min(60, max(1, (args["timeout_secs"] as? Int) ?? 15)))
 
         if lang == "javascript" || lang == "js" {
-            return runJavaScript(code: code, workspaceURL: workspaceURL)
+            return runJavaScript(code: code, workspaceURL: workspaceURL, timeoutSeconds: timeout)
         }
 
         if KernariumLinuxEngine.shared.isRunning {
@@ -359,7 +377,30 @@ final class AgentToolExecutor {
         )
     }
 
-    func runJavaScript(code: String, workspaceURL: URL) -> Outcome {
+    func runJavaScript(code: String, workspaceURL: URL, timeoutSeconds: TimeInterval = 15) -> Outcome {
+        let boxLock = NSLock()
+        var finishedOutcome: Outcome?
+        let sem = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome = self.runJavaScriptSync(code: code, workspaceURL: workspaceURL)
+            boxLock.lock()
+            finishedOutcome = outcome
+            boxLock.unlock()
+            sem.signal()
+        }
+        if sem.wait(timeout: .now() + max(1, timeoutSeconds)) == .timedOut {
+            return Outcome(
+                content: "JavaScript execution timed out after \(Int(timeoutSeconds))s",
+                isError: true
+            )
+        }
+        boxLock.lock()
+        let res = finishedOutcome ?? Outcome(content: "JavaScript execution failed", isError: true)
+        boxLock.unlock()
+        return res
+    }
+
+    private func runJavaScriptSync(code: String, workspaceURL: URL) -> Outcome {
         guard let ctx = JSContext() else {
             return Outcome(content: "Failed to initialize JavaScriptCore context", isError: true)
         }
@@ -445,6 +486,17 @@ final class AgentToolExecutor {
     private func toolCalculate(_ args: [String: Any]) -> Outcome {
         guard let expr = args["expression"] as? String, !expr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return Outcome(content: "calculate: missing `expression`", isError: true)
+        }
+        // Strict math-expression guard: disallow statements, assignments,
+        // functions, loops, or prototype traversal inside `calculate`.
+        let forbidden = ["function", "=>", "eval", "import", "while", "for", "return",
+                         "new ", "this", "globalThis", "constructor", "__proto__", "prototype",
+                         ";", "{", "}"]
+        for tok in forbidden where expr.contains(tok) {
+            return Outcome(
+                content: "calculate: disallowed token '\(tok)' in math expression; use run_code for general JavaScript",
+                isError: true
+            )
         }
         guard let ctx = JSContext() else {
             return Outcome(content: "calculate: JSContext unavailable", isError: true)
@@ -551,10 +603,18 @@ final class AgentToolExecutor {
         return Outcome(content: rendered, isError: false)
     }
 
+    private func isBlockedMetadataHost(_ url: URL) -> Bool {
+        guard let host = url.host?.lowercased() else { return true }
+        return host == "169.254.169.254" || host == "metadata.google.internal" || host == "metadata.goog"
+    }
+
     private func toolReadURL(_ args: [String: Any]) -> Outcome {
         guard let urlStr = args["url"] as? String, let url = URL(string: urlStr),
               ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             return Outcome(content: "read_url: invalid http/https URL", isError: true)
+        }
+        if isBlockedMetadataHost(url) {
+            return Outcome(content: "read_url: cloud metadata hosts are blocked", isError: true)
         }
         let maxChars = min(20_000, max(200, (args["max_chars"] as? Int) ?? 6_000))
         let offset = max(0, (args["offset"] as? Int) ?? 0)
@@ -595,13 +655,23 @@ final class AgentToolExecutor {
               ["http", "https"].contains(url.scheme?.lowercased() ?? "") else {
             return Outcome(content: "http_request: invalid http/https URL", isError: true)
         }
+        if isBlockedMetadataHost(url) {
+            return Outcome(content: "http_request: cloud metadata hosts are blocked", isError: true)
+        }
         let method = ((args["method"] as? String) ?? "GET").uppercased()
         let timeout = TimeInterval(min(60, max(1, (args["timeout_secs"] as? Int) ?? 20)))
 
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = method
         if let headers = args["headers"] as? [String: String] {
-            for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
+            for (k, v) in headers {
+                guard !k.isEmpty,
+                      !k.contains("\r"), !k.contains("\n"),
+                      !v.contains("\r"), !v.contains("\n") else {
+                    return Outcome(content: "http_request: invalid control character in header '\(k)'", isError: true)
+                }
+                req.setValue(v, forHTTPHeaderField: k)
+            }
         }
         if let body = args["body"] as? String {
             req.httpBody = Data(body.utf8)
@@ -636,9 +706,16 @@ final class AgentToolExecutor {
         defer { memoryLock.unlock() }
 
         var store: [String: String] = [:]
-        if let data = try? Data(contentsOf: memoryFileURL),
-           let decoded = try? JSONDecoder().decode([String: String].self, from: data) {
-            store = decoded
+        if FileManager.default.fileExists(atPath: memoryFileURL.path) {
+            do {
+                let data = try Data(contentsOf: memoryFileURL)
+                store = try JSONDecoder().decode([String: String].self, from: data)
+            } catch {
+                return Outcome(
+                    content: "memory_kv: failed to parse existing agent_memory.json (\(error.localizedDescription)); refusing to overwrite corrupt store",
+                    isError: true
+                )
+            }
         }
 
         switch action {
@@ -720,15 +797,31 @@ final class AgentToolExecutor {
     // MARK: - HTTP & HTML Utilities
 
     private func syncHTTP(_ request: URLRequest) -> (Data?, HTTPURLResponse?, Error?) {
+        final class Box {
+            let lock = NSLock()
+            var data: Data?
+            var resp: HTTPURLResponse?
+            var err: Error?
+        }
+        let box = Box()
         let sem = DispatchSemaphore(value: 0)
-        var outData: Data?
-        var outResp: HTTPURLResponse?
-        var outErr: Error?
-        URLSession.shared.dataTask(with: request) { d, r, e in
-            outData = d; outResp = r as? HTTPURLResponse; outErr = e; sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + max(5, request.timeoutInterval + 2))
-        return (outData, outResp, outErr)
+        let task = URLSession.shared.dataTask(with: request) { d, r, e in
+            box.lock.lock()
+            box.data = d
+            box.resp = r as? HTTPURLResponse
+            box.err = e
+            box.lock.unlock()
+            sem.signal()
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + max(5, request.timeoutInterval + 2)) == .timedOut {
+            task.cancel()
+            return (nil, nil, URLError(.timedOut))
+        }
+        box.lock.lock()
+        let result = (box.data, box.resp, box.err)
+        box.lock.unlock()
+        return result
     }
 
     private func parseDuckDuckGoHTML(_ html: String, limit: Int) -> [(title: String, url: String, snippet: String)] {

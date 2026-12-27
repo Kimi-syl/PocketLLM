@@ -47,7 +47,7 @@ case "$MODE" in
         command -v gh >/dev/null || { echo "error: gh CLI is required for --from-gh" >&2; exit 1; }
         TMP="$(mktemp -d)"
         trap 'rm -rf "$TMP"' EXIT
-        RUN_ID="$(gh api "repos/$REPO/actions/runs?status=success&per_page=10" --jq '.workflow_runs[] | select(.name | contains("Kernarium")) | .id' | head -1)"
+        RUN_ID="$(gh api "repos/$REPO/actions/runs?status=success&per_page=10" --jq '[.workflow_runs[] | select(.name | contains("Kernarium")) | .id][0] // empty')"
         [ -n "$RUN_ID" ] || { echo "error: no successful Kernarium CI run found in $REPO" >&2; exit 1; }
         echo "Downloading runtime-xcframeworks from $REPO run #$RUN_ID..."
         gh run download "$RUN_ID" -R "$REPO" -n runtime-xcframeworks -D "$TMP"

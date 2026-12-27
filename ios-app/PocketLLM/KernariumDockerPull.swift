@@ -48,6 +48,18 @@ enum KernariumDockerPull {
                 repository = namePart.contains("/") ? namePart : "library/\(namePart)"
             }
 
+            let allowedHost = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: ".-:"))
+            let allowedRepo = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "/._-"))
+            let allowedTag = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "._-"))
+            guard !registryHost.isEmpty,
+                  registryHost.unicodeScalars.allSatisfy({ allowedHost.contains($0) }),
+                  !repository.isEmpty,
+                  !repository.contains(".."),
+                  repository.unicodeScalars.allSatisfy({ allowedRepo.contains($0) }),
+                  tag.unicodeScalars.allSatisfy({ allowedTag.contains($0) }) else {
+                throw PullError.invalidReference("Unsupported characters in '\(rawInput)'")
+            }
+
             let rawStem = "\(repository)-\(tag)"
             let stem = rawStem.unicodeScalars.map { scalar -> Character in
                 if CharacterSet.alphanumerics.contains(scalar) || scalar == "." || scalar == "-" || scalar == "_" {
@@ -98,7 +110,9 @@ enum KernariumDockerPull {
         try FileManager.default.createDirectory(at: destinationDir, withIntermediateDirectories: true)
 
         onProgress("Resolving \(ref.repository):\(ref.tag) (linux/arm64)…")
-        let manifestURL = URL(string: "https://\(ref.registryHost)/v2/\(ref.repository)/manifests/\(ref.tag)")!
+        guard let manifestURL = URL(string: "https://\(ref.registryHost)/v2/\(ref.repository)/manifests/\(ref.tag)") else {
+            throw PullError.invalidReference("Could not construct manifest URL")
+        }
         let accept = [
             "application/vnd.oci.image.index.v1+json",
             "application/vnd.docker.distribution.manifest.list.v2+json",
@@ -121,7 +135,9 @@ enum KernariumDockerPull {
             }), let digest = arm64["digest"] as? String else {
                 throw PullError.unsupportedArchitecture("No linux/arm64 variant found for \(rawRef)")
             }
-            let childURL = URL(string: "https://\(ref.registryHost)/v2/\(ref.repository)/manifests/\(digest)")!
+            guard let childURL = URL(string: "https://\(ref.registryHost)/v2/\(ref.repository)/manifests/\(digest)") else {
+                throw PullError.corruptManifest("Invalid child manifest digest")
+            }
             let (childData, _) = try await fetchWithAuth(url: childURL, accept: accept, cachedToken: token)
             guard let childJSON = try JSONSerialization.jsonObject(with: childData) as? [String: Any] else {
                 throw PullError.corruptManifest("Child manifest is not JSON")
@@ -139,7 +155,9 @@ enum KernariumDockerPull {
         }
 
         onProgress("Downloading image config…")
-        let configURL = URL(string: "https://\(ref.registryHost)/v2/\(ref.repository)/blobs/\(configDigest)")!
+        guard let configURL = URL(string: "https://\(ref.registryHost)/v2/\(ref.repository)/blobs/\(configDigest)") else {
+            throw PullError.corruptManifest("Invalid config digest")
+        }
         let (configData, _) = try await fetchWithAuth(url: configURL, accept: "*/*", cachedToken: token)
         let configFilename = configDigest.replacingOccurrences(of: ":", with: "_") + ".json"
 
@@ -157,10 +175,13 @@ enum KernariumDockerPull {
             let mediaType = (layer["mediaType"] as? String) ?? ""
             let isGzip = mediaType.contains("gzip") || mediaType.hasSuffix("+gzip")
             let fmt = isGzip ? "gz" : "none"
-            let sizeMB = Double((layer["size"] as? Int64) ?? 0) / (1024 * 1024)
+            let sizeBytes = (layer["size"] as? NSNumber)?.int64Value ?? 0
+            let sizeMB = Double(sizeBytes) / (1024 * 1024)
             onProgress(String(format: "Downloading layer %d/%d (%.1f MB)…", idx + 1, layers.count, sizeMB))
 
-            let blobURL = URL(string: "https://\(ref.registryHost)/v2/\(ref.repository)/blobs/\(digest)")!
+            guard let blobURL = URL(string: "https://\(ref.registryHost)/v2/\(ref.repository)/blobs/\(digest)") else {
+                throw PullError.corruptManifest("Invalid layer digest")
+            }
             let localBlob = stagingDir.appendingPathComponent("layer_\(idx).tar")
             try await downloadBlob(url: blobURL, to: localBlob, expectedDigest: digest, token: token)
 
@@ -272,11 +293,13 @@ enum KernariumDockerPull {
         expectedDigest: String,
         token: String?
     ) async throws {
+        try Task.checkCancellation()
         var req = URLRequest(url: url)
         if let token {
             req.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         }
         let (tmpURL, resp) = try await URLSession.shared.download(for: req)
+        try Task.checkCancellation()
         guard let http = resp as? HTTPURLResponse, (200..<300).contains(http.statusCode) else {
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
             throw PullError.httpError(code, "Layer download failed")

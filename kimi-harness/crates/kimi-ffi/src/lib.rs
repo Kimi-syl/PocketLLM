@@ -69,12 +69,16 @@ pub type KimiFreeFn = extern "C" fn(ptr: *mut c_char);
 /// runner thread with a serialized `Event` JSON string).
 pub type KimiEventFn = extern "C" fn(user_ctx: *mut c_void, event_json: *const c_char);
 
-/// Optional host tool execution callback (invoked synchronously when the model
-/// calls any host-registered tool such as `run_shell`, `run_code`, `web_search`,
-/// `read_url`, `http_request`, `calculate`, `datetime`, `memory_kv`, etc.).
+/// Optional host tool execution callback (invoked synchronously on the runner
+/// thread when the model calls any host-registered tool such as `run_shell`,
+/// `run_code`, `web_search`, `read_url`, `http_request`, `calculate`, etc.).
 ///
-/// Must return a NUL-terminated JSON string (freed via `free_fn`):
-/// `{"content": "...", "is_error": false}`
+/// # Safety contract
+/// - `user_ctx` must remain valid for the lifetime of the `KimiAgentHandle` and
+///   safe to access from the single-writer serialized agent runner queue.
+/// - The returned pointer must either be null or point to a valid, NUL-terminated
+///   UTF-8 JSON string (`{"content": "...", "is_error": false}`) allocated such
+///   that `free_fn` can safely release it.
 pub type KimiToolFn = extern "C" fn(
     user_ctx: *mut c_void,
     tool_name_utf8: *const c_char,
@@ -526,6 +530,9 @@ pub unsafe extern "C" fn kimi_agent_register_host_tools(
     }
 
     if let Some(cb) = tool_fn {
+        // Safety: The caller guarantees `user_ctx` outlives `KimiAgentHandle`
+        // and all calls are serialized on the host's single-writer agent queue
+        // (same ownership contract as `FfiBackend`).
         struct SendCtx(*mut c_void);
         unsafe impl Send for SendCtx {}
         let ctx_wrap = SendCtx(h.user_ctx);
@@ -544,6 +551,7 @@ pub unsafe extern "C" fn kimi_agent_register_host_tools(
                 if raw.is_null() {
                     return ToolOutcome::error(format!("host tool '{name}' returned null"));
                 }
+                // Safety: `KimiToolFn` contract requires a NUL-terminated C string.
                 let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
                 if let Some(free) = free_fn {
                     free(raw);

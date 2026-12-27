@@ -220,14 +220,25 @@ impl ToolRegistry {
         );
     }
 
-    /// Remove all previously registered host tools and restore any built-in
-    /// tools that were shadowed by a host override.
+    /// Remove all previously registered host tools and restore ONLY built-in
+    /// tools that were shadowed by a host override (preserving explicit
+    /// `unregister_tool` removals).
     pub fn clear_host_tools(&mut self) {
-        self.tools.retain(|_, def| !matches!(def.kind, ToolKind::Host));
+        let mut removed_host: Vec<String> = Vec::new();
+        self.tools.retain(|name, def| {
+            if matches!(def.kind, ToolKind::Host) {
+                removed_host.push(name.clone());
+                false
+            } else {
+                true
+            }
+        });
         for def in tools::builtin_defs(&self.config) {
-            self.tools
-                .entry(def.schema.function.name.clone())
-                .or_insert(def);
+            if removed_host.contains(&def.schema.function.name) {
+                self.tools
+                    .entry(def.schema.function.name.clone())
+                    .or_insert(def);
+            }
         }
     }
 

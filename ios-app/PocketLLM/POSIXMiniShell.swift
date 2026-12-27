@@ -1257,14 +1257,35 @@ final class POSIXMiniShell {
         for (k, v) in headers { req.setValue(v, forHTTPHeaderField: k) }
         if let body { req.httpBody = Data(body.utf8) }
 
+        guard !Thread.isMainThread else {
+            return Result(exitCode: 1, stdout: "", stderr: "curl: cannot run synchronously on the main thread\n")
+        }
+        final class Box {
+            let lock = NSLock()
+            var data: Data?
+            var resp: HTTPURLResponse?
+            var err: Error?
+        }
+        let box = Box()
         let sem = DispatchSemaphore(value: 0)
-        var outData: Data?
-        var outResp: HTTPURLResponse?
-        var outErr: Error?
-        URLSession.shared.dataTask(with: req) { d, r, e in
-            outData = d; outResp = r as? HTTPURLResponse; outErr = e; sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 22)
+        let task = URLSession.shared.dataTask(with: req) { d, r, e in
+            box.lock.lock()
+            box.data = d
+            box.resp = r as? HTTPURLResponse
+            box.err = e
+            box.lock.unlock()
+            sem.signal()
+        }
+        task.resume()
+        if sem.wait(timeout: .now() + 22) == .timedOut {
+            task.cancel()
+            return Result(exitCode: 28, stdout: "", stderr: "curl: request timed out\n")
+        }
+        box.lock.lock()
+        let outData = box.data
+        let outResp = box.resp
+        let outErr = box.err
+        box.lock.unlock()
 
         if let outErr {
             return Result(exitCode: 7, stdout: "", stderr: "curl: \(outErr.localizedDescription)\n")

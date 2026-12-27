@@ -57,8 +57,10 @@ final class KernariumLinuxEngine: ObservableObject {
     private var consoleBuffer = ""
     private var consoleWaiters: [DispatchSemaphore] = []
     private let commandSerialQueue = DispatchQueue(label: "ai.pocketllm.kernarium.cmd", qos: .userInitiated)
+    private let commandQueueKey = DispatchSpecificKey<Bool>()
 
     private init() {
+        commandSerialQueue.setSpecific(key: commandQueueKey, value: true)
         let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         imagesDir = docs.appendingPathComponent("LinuxImages", isDirectory: true)
         overlaysDir = docs.appendingPathComponent("LinuxOverlays", isDirectory: true)
@@ -254,10 +256,18 @@ final class KernariumLinuxEngine: ObservableObject {
             }
         }
 
-        // Probe serial readiness asynchronously so the state flips to `.running`
-        // once init drops to a shell prompt, and turn on page-cache trimming.
+        // Wait briefly for initial guest console output before probing serial
+        // readiness so early kernel init is not flooded with shell input.
         commandSerialQueue.async { [weak self] in
             guard let self else { return }
+            let bootStart = Date()
+            while Date().timeIntervalSince(bootStart) < 10 && self.state == .booting {
+                self.consoleLock.lock()
+                let hasOutput = !self.consoleBuffer.isEmpty
+                self.consoleLock.unlock()
+                if hasOutput { break }
+                Thread.sleep(forTimeInterval: 0.25)
+            }
             let deadline = Date().addingTimeInterval(35)
             while Date() < deadline && self.state == .booting {
                 let probe = self.runRawSerialCommand("echo __KERNARIUM_OK__ && mkdir -p /workspace", timeoutSeconds: 4)
@@ -268,7 +278,7 @@ final class KernariumLinuxEngine: ObservableObject {
                     }
                     return
                 }
-                Thread.sleep(forTimeInterval: 0.75)
+                Thread.sleep(forTimeInterval: 1.0)
             }
             if self.state == .booting {
                 DispatchQueue.main.async {
@@ -326,12 +336,12 @@ final class KernariumLinuxEngine: ObservableObject {
     /// Executes a shell command inside the running Kernarium Linux 6.18 guest
     /// with deterministic sentinel framing to capture stdout/stderr and exit code.
     func executeCommand(_ command: String, timeoutSeconds: TimeInterval = 30) -> CommandResult {
-        commandSerialQueue.sync {
-            if state == .quiesced {
-                api?.pointee.resume?()
+        let body: () -> CommandResult = {
+            if self.state == .quiesced {
+                self.api?.pointee.resume?()
                 DispatchQueue.main.async { self.state = .running }
             }
-            guard state == .running, api != nil else {
+            guard self.state == .running, self.api != nil else {
                 return CommandResult(
                     exitCode: 127,
                     output: "Kernarium Linux VM is not running.",
@@ -339,8 +349,12 @@ final class KernariumLinuxEngine: ObservableObject {
                     backend: "kernarium-linux-6.18"
                 )
             }
-            return runRawSerialCommand(command, timeoutSeconds: timeoutSeconds)
+            return self.runRawSerialCommand(command, timeoutSeconds: timeoutSeconds)
         }
+        if DispatchQueue.getSpecific(key: commandQueueKey) == true {
+            return body()
+        }
+        return commandSerialQueue.sync(execute: body)
     }
 
     private func runRawSerialCommand(_ command: String, timeoutSeconds: TimeInterval) -> CommandResult {

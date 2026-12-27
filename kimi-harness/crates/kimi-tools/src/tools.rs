@@ -821,6 +821,11 @@ fn move_file(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError> 
     if src == dst {
         return Ok(ToolOutcome::success(format!("unchanged: {src_display}")));
     }
+    if dst.starts_with(&src) {
+        return Err(ToolError::Other(format!(
+            "{tool}: cannot move {src_display} into itself ({dst_display})"
+        )));
+    }
     if let Some(parent) = dst.parent() {
         if !parent.as_os_str().is_empty() {
             fs::create_dir_all(parent).map_err(|e| {
@@ -830,14 +835,50 @@ fn move_file(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError> 
             })?;
         }
     }
-    fs::rename(&src, &dst).map_err(|e| {
-        ToolError::Other(format!(
-            "{tool}: cannot move {src_display} -> {dst_display}: {e}"
-        ))
-    })?;
+    if let Err(rename_err) = fs::rename(&src, &dst) {
+        // Cross-device fallback (EXDEV): copy then remove when moving across mount points.
+        let is_cross_device = rename_err.raw_os_error() == Some(18) // POSIX EXDEV
+            || rename_err.raw_os_error() == Some(17); // Windows ERROR_NOT_SAME_DEVICE
+        if is_cross_device {
+            copy_recursive(&src, &dst).map_err(|e| {
+                ToolError::Other(format!(
+                    "{tool}: cross-device copy {src_display} -> {dst_display} failed: {e}"
+                ))
+            })?;
+            let rm_res = if src.is_dir() {
+                fs::remove_dir_all(&src)
+            } else {
+                fs::remove_file(&src)
+            };
+            rm_res.map_err(|e| {
+                ToolError::Other(format!(
+                    "{tool}: copied to {dst_display} but failed to remove source {src_display}: {e}"
+                ))
+            })?;
+        } else {
+            return Err(ToolError::Other(format!(
+                "{tool}: cannot move {src_display} -> {dst_display}: {rename_err}"
+            )));
+        }
+    }
     Ok(ToolOutcome::success(format!(
         "moved {src_display} -> {dst_display}"
     )))
+}
+
+fn copy_recursive(src: &Path, dst: &Path) -> io::Result<()> {
+    let meta = fs::metadata(src)?;
+    if meta.is_dir() {
+        fs::create_dir_all(dst)?;
+        for entry in fs::read_dir(src)? {
+            let entry = entry?;
+            copy_recursive(&entry.path(), &dst.join(entry.file_name()))?;
+        }
+        Ok(())
+    } else {
+        fs::copy(src, dst)?;
+        Ok(())
+    }
 }
 
 fn make_dir(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError> {
@@ -990,15 +1031,11 @@ fn glob_files(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError>
                 })
                 .unwrap_or_else(|| child.name.clone());
             let hit = if match_basename {
-                wildcard_match(pattern, &child.name) || glob_match(pattern, &rel_to_root)
+                wildcard_match(pattern, &child.name)
             } else {
                 glob_match(pattern, &rel_to_root)
             };
             if hit {
-                if matches.len() >= max_results {
-                    *truncated = true;
-                    return;
-                }
                 let mut shown = paths.relative_display(&child.canon);
                 if child.is_dir {
                     shown.push('/');
@@ -1032,6 +1069,12 @@ fn glob_files(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError>
         &mut matches,
         &mut truncated,
     );
+
+    matches.sort();
+    if matches.len() > max_results {
+        matches.truncate(max_results);
+        truncated = true;
+    }
 
     if matches.is_empty() {
         return Ok(ToolOutcome::success(format!(
