@@ -74,3 +74,4 @@ ios-app/PhononCore/
 # Kimi Harness Rust build outputs (rebuilt in CI for aarch64-apple-ios).
 kimi-harness/target/
 ios-app/KimiHarnessCore/lib/
+ios-app/PocketMoECore/

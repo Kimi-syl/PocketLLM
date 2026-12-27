@@ -1,0 +1,167 @@
+#if POCKETMOE_STANDALONE
+import Foundation
+
+/// Owns one synchronous Rust session. The queue serializes all access except
+/// cancellation, which sets an atomic flag in the C interface.
+final class PocketMoEEngine {
+    private let handle: OpaquePointer
+    private let queue = DispatchQueue(label: "ai.pocketllm.pocketmoe", qos: .userInitiated)
+    let capacity: Int
+    let cacheMiB: Int
+    let draftName: String?
+
+    static var requested: Bool {
+        UserDefaults.standard.bool(forKey: "settings.standalonePocketMoE")
+    }
+
+    private static func error() -> NSError {
+        NSError(domain: "PocketMoE", code: 1, userInfo: [
+            NSLocalizedDescriptionKey: pmoe_error().map { String(cString: $0) } ?? "PocketMoE failed"
+        ])
+    }
+
+    init(url: URL, draft: URL?, context: Int, cacheMiB: Int, draftMax: Int) throws {
+        let filename = url.lastPathComponent
+        guard filename.hasSuffix("-00001-of-00002.gguf") else {
+            throw NSError(domain: "PocketMoE", code: 2,
+                          userInfo: [NSLocalizedDescriptionKey: "Select Qwen4 GGUF shard 1 of 2."])
+        }
+        let second = url.deletingLastPathComponent()
+            .appendingPathComponent(filename.replacingOccurrences(of: "-00001-of-", with: "-00002-of-"))
+        let packed = url.deletingPathExtension().appendingPathExtension("pmoe")
+        let file = FileManager.default.fileExists(atPath: packed.path) ? packed : url
+        let state = try FileManager.default.url(for: .applicationSupportDirectory,
+            in: .userDomainMask, appropriateFor: nil, create: true)
+            .appendingPathComponent("PocketMoE", isDirectory: true)
+            .appendingPathComponent(filename, isDirectory: true)
+        try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
+        var excluded = URLResourceValues()
+        excluded.isExcludedFromBackup = true
+        var directory = state
+        try directory.setResourceValues(excluded)
+        self.capacity = min(max(context, 1024), 98304)
+        self.cacheMiB = cacheMiB > 0 ? cacheMiB : 512
+        self.draftName = draft?.lastPathComponent
+        let firstPath = strdup(file.path)
+        let secondPath = strdup(second.path)
+        let draftPath = draft.flatMap { strdup($0.path) }
+        let statePath = strdup(state.path)
+        defer { free(firstPath); free(secondPath); free(draftPath); free(statePath) }
+        var config = PmoeConfig()
+        config.abi = PMOE_ABI
+        config.capacity = UInt32(self.capacity)
+        config.cache_mib = UInt32(self.cacheMiB)
+        config.io_workers = 4
+        config.flags = PMOE_METAL | PMOE_PREFETCH
+        config.draft_max = UInt32(min(6, max(0, draftMax)))
+        config.first = UnsafePointer(firstPath)
+        config.ple = UnsafePointer(secondPath)
+        config.draft = UnsafePointer(draftPath)
+        config.checkpoint_dir = UnsafePointer(statePath)
+        guard let pointer = pmoe_open(&config) else { throw Self.error() }
+        handle = pointer
+        if FileManager.default.fileExists(atPath: state.appendingPathComponent("pmoe-state-v1/current.pstate").path),
+           pmoe_restore(pointer) != PMOE_OK {
+            appLog("Starting a fresh session. \(Self.error().localizedDescription)", source: "PocketMoE")
+        }
+    }
+
+    deinit { pmoe_close(handle) }
+    func stop() { pmoe_stop(handle) }
+    func clear() {
+        stop()
+        queue.sync {
+            if pmoe_reset(handle) != PMOE_OK || pmoe_checkpoint(handle) != PMOE_OK {
+                appLog(Self.error().localizedDescription, source: "PocketMoE")
+            }
+        }
+    }
+    func drain() { stop(); queue.sync {} }
+    func checkpointOnExpiration() {
+        stop()
+        queue.async {
+            if pmoe_checkpoint(self.handle) != PMOE_OK {
+                appLog(Self.error().localizedDescription, source: "PocketMoE")
+            }
+        }
+    }
+
+    static func template(_ pairs: [[String]]) -> String {
+        var prompt = ""
+        for pair in pairs where pair.count == 2 {
+            let role = ["user", "system", "assistant"].contains(pair[0]) ? pair[0] : "user"
+            let text = pair[1].replacingOccurrences(of: "<|", with: "<\u{2060}|")
+            prompt += "<|im_start|>\(role)\n\(text)<|im_end|>\n"
+        }
+        return prompt + "<|im_start|>assistant\n"
+    }
+
+    private final class Sink {
+        var bytes = Data()
+        var text = ""
+        let emit: (String) -> Void
+        init(_ emit: @escaping (String) -> Void) { self.emit = emit }
+        func flush(final: Bool = false) {
+            guard !bytes.isEmpty else { return }
+            guard let piece = String(data: bytes, encoding: .utf8) else {
+                if final || bytes.count > 8 {
+                    let piece = String(decoding: bytes, as: UTF8.self)
+                    text += piece; emit(piece); bytes.removeAll(keepingCapacity: true)
+                }
+                return
+            }
+            text += piece
+            emit(piece)
+            bytes.removeAll(keepingCapacity: true)
+        }
+    }
+
+    private func evaluate(_ prompt: String, maxTokens: Int, compact: Bool,
+                          emit: @escaping (String) -> Void) -> LocalEngine.AgentTurnResult {
+        var stats = PmoeStats()
+        let sink = Sink(emit)
+        let opaque = Unmanaged.passUnretained(sink).toOpaque()
+        let flags = PMOE_PARSE_CONTROL | (compact ? PMOE_ALLOW_COMPACT : 0)
+        let status = Array(prompt.utf8).withUnsafeBufferPointer { input in
+            pmoe_run(handle, input.baseAddress, input.count, UInt32(clamping: maxTokens),
+                     flags, { ctx, _, data, count in
+                guard let ctx, let data else { return 0 }
+                let target = Unmanaged<Sink>.fromOpaque(ctx).takeUnretainedValue()
+                target.bytes.append(data, count: count)
+                target.flush()
+                return 1
+            }, opaque, &stats)
+        }
+        let failure = status < 0 ? Self.error().localizedDescription : nil
+        sink.flush(final: true)
+        if let failure { appLog(failure, source: "PocketMoE") }
+        if status == PMOE_OK {
+            for layer in UInt32(0)..<40 {
+                var row = PmoeLayer()
+                if pmoe_layer(handle, layer, &row) == PMOE_OK {
+                    appLog("layer=\(layer) total_us=\(row.total_us) io_us=\(row.read_us) metal_us=\(row.metal_us) hits=\(row.hits)/\(row.requests) prefetch_hits=\(row.prefetch_hits)/\(row.prefetched) free_bytes=\(row.free_bytes)", source: "PocketMoE")
+                }
+            }
+            appLog("epoch=\(stats.epoch) cached=\(stats.cached) tokens=\(stats.generated) accepted=\(stats.accepted)/\(stats.proposed) decode_us=\(stats.decode_us)", source: "PocketMoE")
+        }
+        let snapshot = stats
+        DispatchQueue.main.async { LocalEngine.shared.publishPocketStats(snapshot) }
+        return LocalEngine.AgentTurnResult(ok: status == PMOE_OK, text: sink.text,
+            promptTokens: Int(stats.prompt), cachedTokens: Int(stats.cached),
+            generatedTokens: Int(stats.generated), stopped: stats.stopped != 0,
+            overflow: status == PMOE_OVERFLOW, error: failure)
+    }
+
+    func agent(_ prompt: String, maxTokens: Int, emit: @escaping (String) -> Void) -> LocalEngine.AgentTurnResult {
+        queue.sync { evaluate(prompt, maxTokens: maxTokens, compact: false, emit: emit) }
+    }
+
+    func chat(_ prompt: String, maxTokens: Int, emit: @escaping (String) -> Void, done: @escaping () -> Void) {
+        queue.async {
+            let result = self.evaluate(prompt, maxTokens: maxTokens, compact: true, emit: emit)
+            if let error = result.error { emit(error) }
+            done()
+        }
+    }
+}
+#endif

@@ -166,6 +166,9 @@ final class AgentBackgroundCoordinator: ObservableObject {
             guard let self else { return }
             self.lastBackgroundNote = "iPadOS expiring background window — checkpointing capsule"
             self.onExpiration?()
+            #if POCKETMOE_STANDALONE
+            LocalEngine.shared.checkpointPocketMoE()
+            #endif
             self.stopSilentAudioKeepAlive()
             self.endUIKitBackgroundTask()
         }

@@ -7,6 +7,10 @@ import SwiftUI
 /// and the device layer split at load time. Saying so in the UI is cheaper than
 /// a user wondering why a change did nothing.
 struct SettingsView: View {
+    #if POCKETMOE_STANDALONE
+    @AppStorage("settings.standalonePocketMoE") private var standalone = false
+    @AppStorage("settings.fixedPocketDraft") private var fixedDraft = false
+    #endif
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var speech: PhononTTSEngine
 
@@ -60,6 +64,16 @@ struct SettingsView: View {
 
     private var qwen4Section: some View {
         Section {
+            #if POCKETMOE_STANDALONE
+            Toggle("Standalone PocketMoE (experimental)", isOn: $standalone)
+            if standalone {
+                Text("Reload a two-shard Qwen4 text model to use Metal and greedy decoding. Models with a vision projector stay on llama.cpp.")
+                if settings.enableDFlash {
+                    Toggle("Override adaptive draft length", isOn: $fixedDraft)
+                    Text(fixedDraft ? "Standalone drafts use up to 6 tokens." : "Automatic drafts range from 1 to 6 tokens.")
+                }
+            }
+            #endif
             Button("Apply PocketMoE M2 96k Preset") {
                 settings.applyQwen4iPadSafePreset()
             }

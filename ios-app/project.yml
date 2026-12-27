@@ -117,7 +117,8 @@ targets:
         # PhononCore contributes its own include (module.modulemap + ptts.h) and
         # lib directory; the llama/sd paths stay first because those headers are
         # on the hot path for every native bridge file.
-        HEADER_SEARCH_PATHS: "$(SRCROOT)/llama-headers $(SRCROOT)/sd-headers $(SRCROOT)/PhononCore/include $(SRCROOT)/KimiHarnessCore/include"
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/llama-headers $(SRCROOT)/sd-headers $(SRCROOT)/PhononCore/include $(SRCROOT)/KimiHarnessCore/include $(SRCROOT)/PocketMoECore/include"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(PMOE_SWIFT_FLAGS)"
         LIBRARY_SEARCH_PATHS: "$(SRCROOT)/llama-libs $(SRCROOT)/sd-libs"
         # So `import PhononCore` and `import KimiHarnessCore` find their C module maps.
         SWIFT_INCLUDE_PATHS: "$(SRCROOT)/PhononCore/include $(SRCROOT)/KimiHarnessCore/include"
@@ -138,7 +139,7 @@ targets:
         # line for the device llama/sd slices, and a command-line setting
         # replaces the project one outright - which made `-lptts_ffi` resolve to
         # nothing. A path is immune to that override.
-        OTHER_LDFLAGS: "-lpocketllm_ios -lsdcpp_ios $(SRCROOT)/PhononCore/lib/libptts_ffi.a $(SRCROOT)/KimiHarnessCore/lib/libkimi_ffi.a -framework Accelerate -framework Metal -framework MetalKit -framework CoreML -framework CoreVideo -framework AVFoundation"
+        OTHER_LDFLAGS: "-lpocketllm_ios -lsdcpp_ios $(SRCROOT)/PhononCore/lib/libptts_ffi.a $(SRCROOT)/KimiHarnessCore/lib/libkimi_ffi.a $(PMOE_ARCHIVE) -framework Accelerate -framework Metal -framework MetalKit -framework CoreML -framework CoreVideo -framework AVFoundation"
 
   PocketLLMLiveActivity:
     type: app-extension
