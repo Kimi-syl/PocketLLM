@@ -108,6 +108,7 @@ targets:
     settings:
       base:
         TARGETED_DEVICE_FAMILY: "1,2"
+        CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
         # MLX has no x86_64 slice. Apple Silicon runners build the simulator for
         # arm64 anyway (Debug sets ONLY_ACTIVE_ARCH), and this keeps an Intel
         # runner from trying.
@@ -159,6 +160,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ai.pocketllm.PocketLLM.LiveActivity
         TARGETED_DEVICE_FAMILY: "1,2"
+        CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
         SWIFT_VERSION: "5.10"
