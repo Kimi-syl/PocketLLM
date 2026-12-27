@@ -987,6 +987,8 @@ fn glob_files(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError>
         )));
     }
 
+    const GLOB_MAX_COLLECT: usize = 5_000;
+    let collect_cap = max_results.saturating_mul(10).clamp(max_results, GLOB_MAX_COLLECT);
     let match_basename = !pattern.contains('/');
     let mut visited = HashSet::new();
     let mut matches: Vec<String> = Vec::new();
@@ -999,7 +1001,7 @@ fn glob_files(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError>
         paths: &PathPolicy,
         pattern: &str,
         match_basename: bool,
-        max_results: usize,
+        collect_cap: usize,
         visited: &mut HashSet<PathBuf>,
         matches: &mut Vec<String>,
         truncated: &mut bool,
@@ -1036,6 +1038,10 @@ fn glob_files(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError>
                 glob_match(pattern, &rel_to_root)
             };
             if hit {
+                if matches.len() >= collect_cap {
+                    *truncated = true;
+                    return;
+                }
                 let mut shown = paths.relative_display(&child.canon);
                 if child.is_dir {
                     shown.push('/');
@@ -1049,7 +1055,7 @@ fn glob_files(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError>
                     paths,
                     pattern,
                     match_basename,
-                    max_results,
+                    collect_cap,
                     visited,
                     matches,
                     truncated,
@@ -1064,7 +1070,7 @@ fn glob_files(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError>
         paths,
         &pattern,
         match_basename,
-        max_results,
+        collect_cap,
         &mut visited,
         &mut matches,
         &mut truncated,

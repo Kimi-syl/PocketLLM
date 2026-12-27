@@ -55,9 +55,20 @@ final class POSIXMiniShell {
         ]
     }
 
-    func execute(_ commandLine: String) -> Result {
+    private var currentDeadline: Date?
+
+    private func isTimedOut() -> Bool {
+        if let d = currentDeadline, Date() >= d { return true }
+        return false
+    }
+
+    func execute(_ commandLine: String, deadline: Date? = nil) -> Result {
         lock.lock()
-        defer { lock.unlock() }
+        currentDeadline = deadline
+        defer {
+            currentDeadline = nil
+            lock.unlock()
+        }
 
         let trimmed = commandLine.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
@@ -70,6 +81,10 @@ final class POSIXMiniShell {
         var code = 0
 
         for seg in segments {
+            if isTimedOut() {
+                allErr.append("[command timed out]\n")
+                return Result(exitCode: 124, stdout: allOut, stderr: allErr)
+            }
             switch seg.op {
             case .always: break
             case .andThen: if code != 0 { continue }
@@ -281,6 +296,9 @@ final class POSIXMiniShell {
         var errAccum = ""
 
         for stage in stages {
+            if isTimedOut() {
+                return Result(exitCode: 124, stdout: lastResult.stdout, stderr: errAccum + "[command timed out]\n")
+            }
             let rawTokens = tokenize(stage)
             if rawTokens.isEmpty { continue }
 
@@ -495,7 +513,13 @@ final class POSIXMiniShell {
             return Result(exitCode: missing ? 1 : 0, stdout: out, stderr: "")
         case "sleep":
             let secs = min(10.0, max(0.0, Double(args.first ?? "0") ?? 0))
-            Thread.sleep(forTimeInterval: secs)
+            let end = Date().addingTimeInterval(secs)
+            while Date() < end {
+                if isTimedOut() {
+                    return Result(exitCode: 124, stdout: "", stderr: "sleep: timed out\n")
+                }
+                Thread.sleep(forTimeInterval: min(0.05, max(0.005, end.timeIntervalSinceNow)))
+            }
             return Result(exitCode: 0, stdout: "", stderr: "")
         case "basename":
             guard let p = args.first else { return Result(exitCode: 1, stdout: "", stderr: "basename: missing operand\n") }
@@ -804,6 +828,9 @@ final class POSIXMiniShell {
         var hits: [String] = []
         if let en = FileManager.default.enumerator(at: root, includingPropertiesForKeys: [.isDirectoryKey]) {
             for case let url as URL in en {
+                if isTimedOut() {
+                    return Result(exitCode: 124, stdout: hits.sorted().joined(separator: "\n"), stderr: "find: timed out\n")
+                }
                 let isDir = (try? url.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) ?? false
                 if typeFilter == "f" && isDir { continue }
                 if typeFilter == "d" && !isDir { continue }
@@ -1277,7 +1304,8 @@ final class POSIXMiniShell {
             sem.signal()
         }
         task.resume()
-        if sem.wait(timeout: .now() + 22) == .timedOut {
+        let remaining = currentDeadline.map { max(0.5, $0.timeIntervalSinceNow) } ?? 22.0
+        if sem.wait(timeout: .now() + min(22.0, remaining)) == .timedOut {
             task.cancel()
             return Result(exitCode: 28, stdout: "", stderr: "curl: request timed out\n")
         }

@@ -315,25 +315,8 @@ final class AgentToolExecutor {
             )
         }
 
-        let boxLock = NSLock()
-        var shellRes: POSIXMiniShell.Result?
-        let sem = DispatchSemaphore(value: 0)
-        DispatchQueue.global(qos: .userInitiated).async {
-            let r = self.miniShell.execute(command)
-            boxLock.lock()
-            shellRes = r
-            boxLock.unlock()
-            sem.signal()
-        }
-        if sem.wait(timeout: .now() + timeout) == .timedOut {
-            return Outcome(
-                content: "backend: posix-minishell\nexit_code: 124\n[command timed out after \(Int(timeout))s]",
-                isError: true
-            )
-        }
-        boxLock.lock()
-        let res = shellRes ?? POSIXMiniShell.Result(exitCode: 1, stdout: "", stderr: "shell execution failed")
-        boxLock.unlock()
+        let deadline = Date().addingTimeInterval(timeout)
+        let res = miniShell.execute(command, deadline: deadline)
         let combined = res.combinedOutput
         let body = combined.isEmpty ? "(no output)" : combined
         return Outcome(
@@ -487,16 +470,42 @@ final class AgentToolExecutor {
         guard let expr = args["expression"] as? String, !expr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             return Outcome(content: "calculate: missing `expression`", isError: true)
         }
-        // Strict math-expression guard: disallow statements, assignments,
-        // functions, loops, or prototype traversal inside `calculate`.
-        let forbidden = ["function", "=>", "eval", "import", "while", "for", "return",
-                         "new ", "this", "globalThis", "constructor", "__proto__", "prototype",
-                         ";", "{", "}"]
-        for tok in forbidden where expr.contains(tok) {
+        // Strict allowlist validation: only numeric literals, operators,
+        // grouping brackets, and whitelisted math identifiers are permitted.
+        let allowedChars = CharacterSet(charactersIn: "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_.,+-*/%^()[] &|~<>?:")
+        guard expr.unicodeScalars.allSatisfy({ allowedChars.contains($0) }) else {
             return Outcome(
-                content: "calculate: disallowed token '\(tok)' in math expression; use run_code for general JavaScript",
+                content: "calculate: expression contains disallowed characters; use run_code for general JavaScript",
                 isError: true
             )
+        }
+        let allowedIdentifiers: Set<String> = [
+            "Math", "PI", "E", "LN2", "LN10", "LOG2E", "LOG10E", "SQRT2", "SQRT1_2",
+            "pi", "e", "sqrt", "cbrt", "pow", "abs", "sin", "cos", "tan",
+            "asin", "acos", "atan", "atan2", "sinh", "cosh", "tanh",
+            "log", "log10", "log2", "log1p", "exp", "expm1",
+            "floor", "ceil", "round", "trunc", "sign", "hypot", "min", "max",
+            "sum", "mean", "median", "std", "factorial", "Infinity", "NaN", "true", "false",
+        ]
+        // Strip valid numeric literals (hex 0x..., bin 0b..., oct 0o..., scientific 1e-5)
+        // before inspecting remaining identifiers against the strict whitelist.
+        var stripped = expr
+        for numPat in ["\\b0[xX][0-9a-fA-F]+\\b", "\\b0[bB][01]+\\b", "\\b0[oO][0-7]+\\b", "\\b[0-9]+(?:\\.[0-9]+)?[eE][+-]?[0-9]+\\b"] {
+            if let rx = try? NSRegularExpression(pattern: numPat) {
+                stripped = rx.stringByReplacingMatches(in: stripped, range: NSRange(location: 0, length: (stripped as NSString).length), withTemplate: "0")
+            }
+        }
+        if let idRx = try? NSRegularExpression(pattern: "[A-Za-z_][A-Za-z0-9_]*") {
+            let sns = stripped as NSString
+            for m in idRx.matches(in: stripped, range: NSRange(location: 0, length: sns.length)) {
+                let ident = sns.substring(with: m.range)
+                if !allowedIdentifiers.contains(ident) {
+                    return Outcome(
+                        content: "calculate: disallowed identifier '\(ident)'; use run_code for general JavaScript",
+                        isError: true
+                    )
+                }
+            }
         }
         guard let ctx = JSContext() else {
             return Outcome(content: "calculate: JSContext unavailable", isError: true)
