@@ -1,0 +1,16 @@
+[package]
+name = "kimi-ffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "kimi_ffi"
+crate-type = ["staticlib", "rlib"]
+
+[dependencies]
+kimi-core = { path = "../kimi-core" }
+kimi-engine = { path = "../kimi-engine" }
+kimi-provider = { path = "../kimi-provider" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

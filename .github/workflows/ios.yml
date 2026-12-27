@@ -7,12 +7,14 @@ on:
     branches: [main]
     paths:
       - "ios-app/**"
+      - "kimi-harness/**"
       - "core/**"
       - "app/src/main/cpp/**"
       - ".github/workflows/ios.yml"
   pull_request:
     paths:
       - "ios-app/**"
+      - "kimi-harness/**"
       - "core/**"
       - "app/src/main/cpp/**"
       - ".github/workflows/ios.yml"
@@ -36,9 +38,10 @@ concurrency:
 
 env:
   # Pinned once here so the cache keys, the clone and both cmake builds cannot
-  # drift apart. Bumping this invalidates every llama.cpp cache entry at once,
-  # which is the intent: a new commit means new objects.
-  LLAMA_COMMIT: f280b26983ad0fdb705a0d9ebf0503e76f2899b0
+  # drift apart. Bumped to Dec 2026 HEAD for native Qwen4 (`qwen4exp`), lazy
+  # on-demand mmap PLE table loading (`LLAMA_LAZY_MODE_ON`), `moe_cache_size`,
+  # and `mtmd_helper_init_opt_default()`.
+  LLAMA_COMMIT: 9835ebd03ce75497e8c6ab04397d1ef4a5c47ebe
   # Image generation engine. Pinned like llama.cpp so both platforms
   # build the same code.
   # e6370bf093c = upstream "perf: avoid redundant MOSS QKV and value layout
@@ -217,6 +220,18 @@ jobs:
       - name: Fetch Phonon Core ML runtime
         run: |
           cd ios-app && ./fetch-phonon-core.sh
+
+      - name: Build KimiHarnessCore static library (aarch64-apple-ios)
+        run: |
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain stable
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup target add aarch64-apple-ios
+          IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --release --manifest-path kimi-harness/Cargo.toml --target aarch64-apple-ios -p kimi-ffi
+          mkdir -p ios-app/KimiHarnessCore/lib
+          cp kimi-harness/target/aarch64-apple-ios/release/libkimi_ffi.a ios-app/KimiHarnessCore/lib/libkimi_ffi.a
 
       - name: Generate Xcode project
         run: |
@@ -397,6 +412,8 @@ jobs:
           # sdcpp must be inside the bundle as a dylib, not linked into the app.
           test -f "$APP/Frameworks/libsdcpp_ios.dylib" || {
             echo "$APP/Frameworks/libsdcpp_ios.dylib is missing"; exit 1; }
+          test -d "$APP/PlugIns/PocketLLMLiveActivity.appex" || {
+            echo "$APP/PlugIns/PocketLLMLiveActivity.appex is missing"; exit 1; }
           BIN="$APP/PocketLLM"
           test -f "$BIN" || { echo "no binary at $BIN"; exit 1; }
 

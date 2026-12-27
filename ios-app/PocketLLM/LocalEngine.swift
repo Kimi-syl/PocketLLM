@@ -3,6 +3,9 @@ import UIKit
 
 /// On-device inference using the llama.cpp ObjC++ bridge.
 final class LocalEngine: ObservableObject {
+    /// Shared instance so Chat and Kimi Agent reuse the same loaded model and KV cache.
+    static let shared = LocalEngine()
+
     @Published var state: String = "no model loaded"
 
     /// Time to first token of the last generation, in seconds.
@@ -11,6 +14,20 @@ final class LocalEngine: ObservableObject {
     @Published var lastTokensPerSecond: Double = 0
     /// Tokens emitted by the last generation.
     @Published var lastTokenCount: Int = 0
+    /// Prompt tokens reused via longest-common-prefix KV cache hit.
+    @Published var lastCachedTokens: Int = 0
+    /// Active KV cache quantization label ("F16", "Q8_0", "Q4_0").
+    @Published var kvCacheLabel: String = "Q8_0"
+    /// Filename of the currently loaded GGUF model (for harness usage logs).
+    @Published private(set) var loadedModelName: String = "local-model"
+    /// Detected GGUF architecture (e.g. "qwen4exp").
+    @Published private(set) var modelArchitecture: String = ""
+    /// True when the loaded checkpoint is a Qwen4 MoE + PLE model.
+    @Published private(set) var isQwen4Model: Bool = false
+    /// Active MoE expert device cache size in MiB.
+    @Published private(set) var activeMoeCacheMB: Int = 0
+    /// True when lazy on-demand mmap row reads (`LLAMA_LAZY_MODE_ON`) are enabled.
+    @Published private(set) var activeLazyMode: Bool = true
 
     /// Offload every layer. llama.cpp treats a negative count as "all", but 999
     /// exceeds any model in this family and is what the Android bridge uses, so
@@ -70,7 +87,7 @@ final class LocalEngine: ObservableObject {
     /// to what the build actually supports, so asking for Metal on the simulator
     /// (which has no Metal backend) silently yields a CPU load rather than a
     /// failure — the reported backend below is the truth.
-    func load(url: URL, contextSize: Int32, threads: Int, gpuLayers: Int) {
+    func load(url: URL, contextSize: Int32, threads: Int, gpuLayers: Int, kvCacheType: Int32? = nil) {
         // Native stage logs must land in the same file the Logs tab reads.
         LlamaContext.setLogPath(FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0].appendingPathComponent("pocketllm.log").path)
         appLogMemory("pre-load", source: "llama")
@@ -87,18 +104,35 @@ final class LocalEngine: ObservableObject {
         let securityScoped = url.startAccessingSecurityScopedResource()
         securedURL = url
         securedActive = securityScoped
+        let effectiveKV = kvCacheType ?? Int32(AppSettings.shared.kvCacheType)
+        let settings = AppSettings.shared
+        let header = GGUFHeader.read(url)
+        if header?.isQwen4 == true {
+            appLog("detected Qwen4 architecture (\(header?.architecture ?? "qwen4")) — using lazy mmap + PLE on CPU + MoE cache \(settings.moeCacheMB) MB", source: "llama")
+        }
         do {
             let ctx = try LlamaContext(modelPath: url.path,
                                        contextSize: contextSize,
                                        batchSize: 2048,
                                        threads: Int32(threads),
-                                       nGpuLayers: Int32(gpuLayers))
+                                       nGpuLayers: Int32(gpuLayers),
+                                       kvCacheType: effectiveKV,
+                                       lazyMode: settings.lazyMode,
+                                       pleOnCpu: settings.pleOnCpu,
+                                       moeCacheMB: Int32(settings.moeCacheMB),
+                                       loadMtp: settings.loadMtp)
             context = ctx
             let backend = ctx.usingGpu ? "Metal" : "CPU"
-            // contextLength is an ObjC method, not a property: without the call
-            // Swift interpolates the function value itself.
-            state = "\(url.lastPathComponent) · \(backend) · ctx \(ctx.contextLength())"
-            appLog("\(url.lastPathComponent) · \(backend) · ctx \(ctx.contextLength())", source: "llama")
+            kvCacheLabel = ctx.kvCacheLabel
+            loadedModelName = url.lastPathComponent
+            modelArchitecture = ctx.modelArchitecture
+            isQwen4Model = ctx.isQwen4
+            activeMoeCacheMB = Int(ctx.activeMoeCacheMB)
+            activeLazyMode = ctx.activeLazyMode
+            lastCachedTokens = 0
+            let qwenTag = ctx.isQwen4 ? " · Qwen4 lazy=\(ctx.activeLazyMode ? "on" : "auto") moe=\(ctx.activeMoeCacheMB)M" : ""
+            state = "\(url.lastPathComponent) · \(backend) · ctx \(ctx.contextLength()) · KV \(ctx.kvCacheLabel)\(qwenTag)"
+            appLog(state, source: "llama")
 
             // Vision models ship as two files in one folder: the text model and
             // its projector. Loading the companion here means the attachment
@@ -132,6 +166,105 @@ final class LocalEngine: ObservableObject {
     }
 
     var isReady: Bool { context != nil }
+
+    func clearKVCache() {
+        context?.clearKVCache()
+        DispatchQueue.main.async {
+            self.lastCachedTokens = 0
+        }
+    }
+
+    struct AgentTurnResult {
+        let ok: Bool
+        let text: String
+        let promptTokens: Int
+        let cachedTokens: Int
+        let generatedTokens: Int
+        let stopped: Bool
+        let overflow: Bool
+        let error: String?
+    }
+
+    /// Synchronous helper invoked from KimiAgentEngine's background queue.
+    /// Uses `allowTruncate: false` so overflowing prompts trigger Kimi Harness
+    /// epoch rollover instead of silently dropping the system prompt or history.
+    func generateAgentTurnSync(
+        prompt: String,
+        maxTokens: Int,
+        temperature: Float,
+        topP: Float,
+        topK: Int32,
+        onToken: ((String) -> Void)? = nil
+    ) -> AgentTurnResult {
+        guard let ctx = context else {
+            return AgentTurnResult(
+                ok: false, text: "", promptTokens: 0, cachedTokens: 0,
+                generatedTokens: 0, stopped: false, overflow: false,
+                error: "No local model loaded in PocketLLM."
+            )
+        }
+        let sem = DispatchSemaphore(value: 0)
+        let lock = NSLock()
+        var buffer = ""
+        var firstTokenAt: DispatchTime?
+        var tokenCount = 0
+        let started = DispatchTime.now()
+        var out = AgentTurnResult(
+            ok: false, text: "", promptTokens: 0, cachedTokens: 0,
+            generatedTokens: 0, stopped: false, overflow: false, error: nil
+        )
+
+        ctx.generate(
+            prompt,
+            maxTokens: Int32(maxTokens),
+            temperature: temperature,
+            topP: topP,
+            topK: topK,
+            allowTruncate: false
+        ) { piece in
+            lock.lock()
+            buffer.append(piece)
+            tokenCount += 1
+            if firstTokenAt == nil { firstTokenAt = DispatchTime.now() }
+            lock.unlock()
+            onToken?(piece)
+        } completion: { promptTokens, cachedTokens, generatedTokens, stopped, overflow in
+            lock.lock()
+            let finalText = buffer
+            let first = firstTokenAt
+            let count = tokenCount
+            lock.unlock()
+
+            let ended = DispatchTime.now()
+            let ttft = first.map { Double($0.uptimeNanoseconds - started.uptimeNanoseconds) / 1e9 } ?? 0
+            let window = first.map { Double(ended.uptimeNanoseconds - $0.uptimeNanoseconds) / 1e9 } ?? 0
+            let rate = window > 0 ? Double(count) / window : 0
+
+            DispatchQueue.main.async {
+                self.lastTTFT = ttft
+                self.lastTokensPerSecond = rate
+                self.lastTokenCount = Int(generatedTokens)
+                self.lastCachedTokens = Int(cachedTokens)
+            }
+            out = AgentTurnResult(
+                ok: !overflow && (promptTokens > 0 || generatedTokens > 0),
+                text: finalText,
+                promptTokens: Int(promptTokens),
+                cachedTokens: Int(cachedTokens),
+                generatedTokens: Int(generatedTokens),
+                stopped: stopped,
+                overflow: overflow,
+                error: overflow ? "Context window exceeded" : nil
+            )
+            sem.signal()
+        }
+        sem.wait()
+        return out
+    }
+
+    func applyTemplate(pairs: [[String]]) -> String? {
+        context?.applyTemplate(pairs)
+    }
 
     /// Attaches a projector the user picked by hand, for the case where the
     /// mmproj does not sit beside the model or does not carry "mmproj" in its
@@ -274,14 +407,15 @@ final class LocalEngine: ObservableObject {
                      maxTokens: Int32(sampling.maxTokens),
                      temperature: sampling.temperature,
                      topP: sampling.topP,
-                     topK: Int32(sampling.topK)) { piece in
+                     topK: Int32(sampling.topK),
+                     allowTruncate: true) { piece in
             lock.lock()
             tokenCount += 1
             let now = DispatchTime.now()
             if firstTokenAt == nil { firstTokenAt = now }
             lock.unlock()
             onToken(piece)
-        } completion: { _, _, _ in
+        } completion: { _, cachedTokens, _, _, _ in
             lock.lock()
             let count = tokenCount
             let first = firstTokenAt
@@ -300,6 +434,7 @@ final class LocalEngine: ObservableObject {
                 self.lastTTFT = ttft
                 self.lastTokensPerSecond = rate
                 self.lastTokenCount = count
+                self.lastCachedTokens = Int(cachedTokens)
             }
             done()
         }

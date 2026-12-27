@@ -436,6 +436,10 @@ final class ModelStore: ObservableObject {
         let bundleFolders = Set((foundBundles + foundIncomplete).map {
             $0.folder.standardizedFileURL.path
         })
+        // Collect all GGUF files first so split-shard models (e.g. Qwen4-35B-A3B
+        // `-00001-of-00002.gguf` + `-00002-of-00002.gguf`) show only shard 1 with
+        // the combined total size, instead of listing shard 2 as a broken model.
+        var ggufEntries: [(url: URL, size: Int64)] = []
         if let enumerator = fileManager.enumerator(
             at: root,
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
@@ -447,8 +451,25 @@ final class ModelStore: ObservableObject {
                 guard values?.isRegularFile == true else { continue }
                 let parent = url.deletingLastPathComponent().standardizedFileURL.path
                 guard !bundleFolders.contains(parent) else { continue }
-                found.append(
-                    InstalledModel(url: url, kind: .gguf, size: Int64(values?.fileSize ?? 0)))
+                let lower = url.lastPathComponent.lowercased()
+                if lower.contains("mmproj") || lower.contains("projector") { continue }
+                ggufEntries.append((url, Int64(values?.fileSize ?? 0)))
+            }
+        }
+        var splitTotals: [String: Int64] = [:]
+        for item in ggufEntries {
+            if let shard = GGUFHeader.parseSplitShard(name: item.url.lastPathComponent) {
+                let key = item.url.deletingLastPathComponent().path + "/" + shard.prefix + "|\(shard.total)"
+                splitTotals[key, default: 0] += item.size
+            }
+        }
+        for item in ggufEntries {
+            if let shard = GGUFHeader.parseSplitShard(name: item.url.lastPathComponent) {
+                guard shard.index == 1 else { continue }
+                let key = item.url.deletingLastPathComponent().path + "/" + shard.prefix + "|\(shard.total)"
+                found.append(InstalledModel(url: item.url, kind: .gguf, size: splitTotals[key] ?? item.size))
+            } else {
+                found.append(InstalledModel(url: item.url, kind: .gguf, size: item.size))
             }
         }
 
@@ -501,8 +522,22 @@ final class ModelStore: ObservableObject {
 
     func delete(_ model: InstalledModel) {
         do {
-            try FileManager.default.removeItem(at: model.url)
-            notice = "deleted \(model.name)"
+            if model.kind == .gguf,
+               let shard = GGUFHeader.parseSplitShard(name: model.name) {
+                let dir = model.url.deletingLastPathComponent()
+                let siblings = (try? FileManager.default.contentsOfDirectory(
+                    at: dir, includingPropertiesForKeys: nil)) ?? []
+                for sibling in siblings {
+                    if let other = GGUFHeader.parseSplitShard(name: sibling.lastPathComponent),
+                       other.prefix == shard.prefix && other.total == shard.total {
+                        try FileManager.default.removeItem(at: sibling)
+                    }
+                }
+                notice = "deleted \(shard.prefix) (\(shard.total) shards)"
+            } else {
+                try FileManager.default.removeItem(at: model.url)
+                notice = "deleted \(model.name)"
+            }
         } catch {
             notice = "could not delete \(model.name): \(error.localizedDescription)"
         }

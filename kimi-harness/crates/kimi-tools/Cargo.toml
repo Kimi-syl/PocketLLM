@@ -1,0 +1,24 @@
+[package]
+name = "kimi-tools"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kimi-core = { path = "../kimi-core" }
+serde.workspace = true
+serde_json.workspace = true
+similar.workspace = true
+wait-timeout.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+# Development/test helper used by the MCP integration tests to emulate a stdio
+# MCP server. It is a normal binary target so `cargo test` builds it and sets
+# CARGO_BIN_EXE_kimi-mcp-mock; it is not exposed as a library API.
+[[bin]]
+name = "kimi-mcp-mock"
+path = "src/bin/kimi-mcp-mock.rs"
+

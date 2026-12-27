@@ -1,0 +1,4 @@
+module KimiHarnessCore {
+    header "kimi_ffi.h"
+    export *
+}

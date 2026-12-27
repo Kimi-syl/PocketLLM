@@ -1,0 +1,19 @@
+[package]
+name = "kimi-engine"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+kimi-core = { path = "../kimi-core" }
+kimi-provider = { path = "../kimi-provider" }
+kimi-tools = { path = "../kimi-tools" }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+wait-timeout.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

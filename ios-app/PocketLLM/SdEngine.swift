@@ -111,55 +111,6 @@ final class SdEngine: ObservableObject {
     /// carry into the next session's generation.
     @Published var initImage: UIImage?
     @Published var strength: Float = 0.6
-    /// Video: Wan 2.2 TI2V and friends go through generate_video, not
-    /// generate_image, and their checkpoints are refused in image mode on
-    /// purpose (a phone cannot hold a multi-frame graph plus the weights). The
-    /// frame count has to be 4n+1 for these models; the UI only offers those.
-    @Published var videoMode = false
-    @Published var videoFrames = SdEngine.wanTurboFrames
-    @Published var videoFps = SdEngine.wanTurboFps
-    @Published var videoFlowShift: Float = SdEngine.wanTurboFlowShift
-    @Published private(set) var videoFramesOut: [UIImage] = []
-
-    // MARK: - Wan 2.2 Turbo defaults
-    //
-    // The distilled TI2V 5B checkpoint is trained for 4-8 steps at CFG 1, on the
-    // 480x832 canvas it was trained at, with 4n+1 frames (the VAE's temporal
-    // stride is 4, so any other count is silently truncated while the sampler
-    // still budgets for it). Running it at the generic 20 steps / CFG 7 defaults
-    // produces noise rather than a worse picture, so the values live here as
-    // constants and are applied whenever video mode is switched on, instead of
-    // being a suggestion the UI makes and the engine might not honour.
-    static let wanTurboSteps = 8
-    static let wanTurboCfg: Float = 1.0
-    static let wanTurboWidth = 480
-    static let wanTurboHeight = 832
-    static let wanTurboFps = 12
-    static let wanTurboFrames = 13
-    static let wanTurboFlowShift: Float = 3
-
-    /// Rounds a requested frame count to the nearest valid 4n+1 at or below it,
-    /// never below 1. Wan's temporal VAE compresses four frames into one latent
-    /// step, so 4n+1 is the only count that decodes without dropping frames.
-    nonisolated static func normalizeFrameCount(_ requested: Int) -> Int {
-        guard requested > 4 else { return 1 }
-        let n = (requested - 1) / 4
-        return n * 4 + 1
-    }
-
-    /// Puts every Wan-specific parameter back to the distilled defaults. Called
-    /// when video mode is enabled and after the Wan bundle finishes downloading,
-    /// so a tab that was left on image defaults still runs the checkpoint the
-    /// way it was trained.
-    func applyWanTurboDefaults() {
-        steps = SdEngine.wanTurboSteps
-        cfg = SdEngine.wanTurboCfg
-        width = SdEngine.wanTurboWidth
-        height = SdEngine.wanTurboHeight
-        videoFrames = SdEngine.wanTurboFrames
-        videoFps = SdEngine.wanTurboFps
-        videoFlowShift = SdEngine.wanTurboFlowShift
-    }
 
     /// Hires: a second pass at `hiresScale` times the canvas, re-denoised for
     /// `hiresSteps` at `hiresStrength`. Costs roughly a second base pass plus a
@@ -400,37 +351,13 @@ final class SdEngine: ObservableObject {
     }
 
 
-    /// Empties every slot the video path does not use.
-    ///
-    /// The video tab's model is a DiT plus its umt5 encoder plus a tiny decoder.
-    /// A VAE, CLIP-L/G, a tokenizer, a refiner checkpoint or a LoRA in the same
-    /// context is at best ignored and at worst merged with the wrong shapes, so
-    /// the video path drops them instead of forwarding whatever happened to be
-    /// left in the engine.
-    private func clearSlotsNotUsedByVideo() {
-        var cleared: [String] = []
-        if !vae.isEmpty { vae = ""; cleared.append("VAE") }
-        if !clipL.isEmpty { clipL = ""; cleared.append("CLIP-L") }
-        if !clipG.isEmpty { clipG = ""; cleared.append("CLIP-G") }
-        if !tokenizer.isEmpty { tokenizer = ""; cleared.append("tokenizer") }
-        if !refinerModel.isEmpty { refinerModel = ""; cleared.append("refiner") }
-        if !loras.isEmpty { loras = ""; cleared.append("LoRA") }
-        if !cleared.isEmpty {
-            appLog("sd: video mode ignores \(cleared.joined(separator: ", ")) — only DiT + encoder + TAE are loaded", source: "sd")
-        }
-    }
-
     func load() {
-        // A video checkpoint is refused in image mode because the picture path
-        // cannot decode multiple frames and the weights plus a multi-frame graph
-        // do not fit. With 影片模式 the user is asking for exactly that run, so
-        // the slot is allowed through and the generate button routes to the
-        // video entry point instead.
-        if !videoMode,
-           let bad = [mainModel, textEncoder, vae, clipL, clipG, t5]
+        // Video generation lives on the `feature/video-generation` branch.
+        // Refuse video checkpoints here so they cannot hit GGML_ABORT in image mode.
+        if let bad = [mainModel, textEncoder, vae, clipL, clipG, t5]
                .first(where: { !$0.isEmpty && Self.isVideoCheckpoint($0) }) {
-            phase = .failed("這是影片模型（\(bad)）。手機記憶體放不下多幀影片：要跑請開「影片模式」，否則請改用圖片模型。")
-            appLog("sd: refused video checkpoint \(bad) (影片模式 is off)", source: "sd")
+            phase = .failed("這是影片模型（\(bad)）。影片生成功能已分離到 feature/video-generation 分支；此分支請改用圖片模型。")
+            appLog("sd: refused video checkpoint \(bad) (video moved to feature/video-generation)", source: "sd")
             return
         }
         guard !mainModel.isEmpty || !textEncoder.isEmpty else {
@@ -439,21 +366,7 @@ final class SdEngine: ObservableObject {
         }
 
         // Refuse a mismatched slot here rather than letting stable-diffusion.cpp
-        // abort inside new_sd_ctx. The engine merges `taesd_path` and `vae_path`
-        // into the model it is building and calls ggml_new_tensor on the shapes
-        // it expected, so a Wan 3D decoder under a 2D checkpoint is a SIGABRT,
-        // not a returned NULL — there is no error for Swift to throw after that
-        // point, which is why this check has to come first.
-        // The video tab configures three files - DiT, umt5 encoder, tiny decoder -
-        // and nothing else. Anything still set in the other slots (a VAE left
-        // over from an image model, a LoRA, a tokenizer, a refiner) gets merged
-        // into the same context and is exactly how a mismatch reaches ggml. So
-        // they are cleared rather than passed on and hoped about: no guessing and
-        // no silent carry-over.
-        if track == .video || videoMode {
-            clearSlotsNotUsedByVideo()
-        }
-
+        // abort inside new_sd_ctx.
         let verdict = SlotCompat.validate(main: mainModel, vae: vae, tae: tae)
         lastSlotVerdict = verdict
         if let problem = verdict.problem {
@@ -674,120 +587,6 @@ final class SdEngine: ObservableObject {
         if reload { needsReload = true }
         appLog("sd: refine pass — \(URL(fileURLWithPath: refinerModel).lastPathComponent) \(w8)x\(h8) strength \(refinerStrength)", source: "sd")
         generate()
-    }
-
-    /// Video generation: the same shape as `generate()` but through
-    /// `generate_video`, which returns frames instead of one image.
-    ///
-    /// No MLX-VAE hand-off here - the latents hook lives in the image pipeline,
-    /// and the engine's own decode is what the tiny decoder slot is for. There
-    /// is also no second fallback: a failed frame is not worth re-sampling a
-    /// dozen frames for, and the watchdog levers (flash attention, n_cb, the
-    /// tiny decoder) are already applied.
-    func generateVideo() {
-        guard let ctx = context else {
-            phase = .failed("尚未載入模型")
-            return
-        }
-        if needsReload {
-            needsReload = false
-            resumeAfterReload = true
-            appLog("sd: reloading the model after the failed run", source: "sd")
-            context = nil
-            load()
-            return
-        }
-        phase = .running(step: 0, steps: steps)
-        pollTask?.cancel()
-        pollTask = Task { [weak self] in
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: .milliseconds(300))
-                } catch {
-                    return
-                }
-                guard let self, let c = self.context, !Task.isCancelled else { return }
-                let step = Int(c.progressStep)
-                let total = Int(c.progressSteps)
-                if total > 0, case .running = self.phase {
-                    self.phase = .running(step: step, steps: total)
-                    if step != self.lastLoggedStep {
-                        self.lastLoggedStep = step
-                        appLog(String(format: "sd: step %d/%d · %@",
-                                      step, total, LogStore.memoryDescription()), source: "sd")
-                    }
-                }
-            }
-        }
-
-        let promptText = prompt
-        let negativeText = negative
-        let (w, h, n) = (width, height, steps)
-        let (c, s0) = (cfg, seed)
-        // 4n+1 is a property of the model, not of the picker: the UI only
-        // offers valid counts, but a value restored from a preset or set in code
-        // still has to be normalised before it reaches the graph.
-        let frames = SdEngine.normalizeFrameCount(videoFrames)
-        if frames != videoFrames {
-            appLog("sd: frames \(videoFrames) is not 4n+1; using \(frames) for this run", source: "sd")
-            videoFrames = frames
-        }
-        let (fps, flow) = (videoFps, videoFlowShift)
-        let strengthValue = strength
-        let initSpec = initImage.flatMap { SdEngine.imageSpec(from: $0, width: w, height: h) }
-        let modelName = URL(fileURLWithPath: mainModel).lastPathComponent
-
-        Task.detached(priority: .userInitiated) { [weak self] in
-            let started = Date()
-            appLog(String(format: "sd: entering generateVideo (%dx%d, %d frames @ %d fps, %d steps, cfg %.1f, flow %.1f%@) · %@",
-                          w, h, frames, fps, n, c, flow,
-                          initSpec != nil ? String(format: ", i2v %.2f", strengthValue) : "",
-                          LogStore.memoryDescription()), source: "sd")
-            var out: [UIImage] = []
-            do {
-                let images = try ctx.generateVideo(
-                    promptText, negative: negativeText.isEmpty ? nil : negativeText,
-                    width: Int32(w), height: Int32(h), frames: Int32(frames), fps: Int32(fps),
-                    steps: Int32(n), cfg: c, flowShift: flow, seed: s0,
-                    initImage: initSpec, strength: strengthValue)
-                out = (images ?? []).compactMap { SdEngine.bitmap(from: $0) }
-            } catch {
-                await MainActor.run {
-                    guard let self else { return }
-                    self.pollTask?.cancel()
-                    self.pollTask = nil
-                    self.needsReload = true
-                    self.phase = .failed(error.localizedDescription)
-                    appLog("sd video failed: \(error.localizedDescription)", source: "sd")
-                }
-                return
-            }
-            let secs = Date().timeIntervalSince(started)
-            await MainActor.run {
-                guard let self else { return }
-                self.pollTask?.cancel()
-                self.pollTask = nil
-                if out.isEmpty {
-                    self.needsReload = true
-                    self.phase = .failed("影片沒有輸出")
-                    appLog("sd video failed: no frames", source: "sd")
-                } else {
-                    self.videoFramesOut = out
-                    // The result area renders `images`, so a video is shown as
-                    // its frames; the archive keeps the first one as the still.
-                    self.images = out
-                    self.needsReload = false
-                    self.phase = .succeeded
-                    let archive = GalleryStore.Meta(
-                        prompt: promptText, negative: negativeText,
-                        width: w, height: h, steps: n, seed: s0, model: modelName)
-                    self.lastArchive = archive
-                    if let first = out.first { GalleryStore.shared.save(first, meta: archive) }
-                    appLog(String(format: "sd generated %d frame(s) · %.1fs · %@",
-                                  out.count, secs, LogStore.memoryDescription()), source: "sd")
-                }
-            }
-        }
     }
 
     // MARK: - Generation

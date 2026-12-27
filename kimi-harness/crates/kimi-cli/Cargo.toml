@@ -1,0 +1,20 @@
+[package]
+name = "kimi-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "kimi-harness"
+path = "src/main.rs"
+
+[dependencies]
+kimi-core = { path = "../kimi-core" }
+kimi-provider = { path = "../kimi-provider" }
+kimi-tools = { path = "../kimi-tools" }
+kimi-engine = { path = "../kimi-engine" }
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+toml_edit.workspace = true

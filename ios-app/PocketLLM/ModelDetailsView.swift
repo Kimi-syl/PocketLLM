@@ -87,10 +87,30 @@ struct ModelDetailsView: View {
             }
             .task {
                 if let modelURL {
-                    caps = isMLX ? ModelInspector.inspect(directory: modelURL)
-                                 : ModelCapabilities(isVision: ModelInspector.companionProjection(for: modelURL) != nil,
-                                                     evidence: "同目錄下的 mmproj 檔")
-                    if !isMLX { projection = ModelInspector.companionProjection(for: modelURL) }
+                    if isMLX {
+                        caps = ModelInspector.inspect(directory: modelURL)
+                    } else {
+                        let header = GGUFHeader.read(modelURL)
+                        let hasMmproj = ModelInspector.companionProjection(for: modelURL) != nil
+                        var parts: [String] = []
+                        if let arch = header?.architecture {
+                            parts.append("arch: \(arch)")
+                        }
+                        if header?.isQwen4 == true {
+                            parts.append("Qwen4 MoE + PLE (use lazy mmap)")
+                        }
+                        if let shard = GGUFHeader.parseSplitShard(name: modelURL.lastPathComponent) {
+                            parts.append("分片 \(shard.index)/\(shard.total)")
+                        }
+                        parts.append(hasMmproj ? "同目錄下的 mmproj 檔" : "無 mmproj")
+                        caps = ModelCapabilities(
+                            isVision: hasMmproj,
+                            architectures: header?.architecture.map { [$0] } ?? [],
+                            modelType: header?.isQwen4 == true ? "qwen4" : "",
+                            evidence: parts.joined(separator: " · ")
+                        )
+                        projection = ModelInspector.companionProjection(for: modelURL)
+                    }
                 }
             }
         }

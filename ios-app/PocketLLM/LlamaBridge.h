@@ -30,10 +30,59 @@ void LlamaBackendFree(void);
                                  batchSize:(int32_t)batchSize
                                    threads:(int)threads
                                 nGpuLayers:(int32_t)nGpuLayers
+                               kvCacheType:(int32_t)kvCacheType
+                                  lazyMode:(BOOL)lazyMode
+                                  pleOnCpu:(BOOL)pleOnCpu
+                                moeCacheMB:(int32_t)moeCacheMB
+                                   loadMtp:(BOOL)loadMtp
+                    error:(NSError * _Nullable * _Nullable)error;
+
+- (nullable instancetype)initWithModelPath:(NSString *)path
+                               contextSize:(int32_t)contextSize
+                                 batchSize:(int32_t)batchSize
+                                   threads:(int)threads
+                                nGpuLayers:(int32_t)nGpuLayers
+                               kvCacheType:(int32_t)kvCacheType
+                    error:(NSError * _Nullable * _Nullable)error;
+
+/// Backwards-compatible initializer using Q8_0 KV cache when Flash Attention is enabled.
+- (nullable instancetype)initWithModelPath:(NSString *)path
+                               contextSize:(int32_t)contextSize
+                                 batchSize:(int32_t)batchSize
+                                   threads:(int)threads
+                                nGpuLayers:(int32_t)nGpuLayers
                     error:(NSError * _Nullable * _Nullable)error;
 
 /// messages: array of @[role, content] pairs; returns the rendered prompt.
 - (nullable NSString *)applyTemplate:(NSArray<NSArray<NSString *> *> *)messages;
+
+/// Clears the KV cache and resets prefix-reuse tracking (call on epoch rollover
+/// or session switch so cache hit metrics stay exact).
+- (void)clearKVCache;
+
+/// Tokens reused from the previous turn's KV cache via longest-common-prefix matching.
+@property (nonatomic, readonly) int32_t lastCachedTokens;
+/// Active KV cache quantization label ("F16", "Q8_0", or "Q4_0").
+@property (nonatomic, readonly) NSString *kvCacheLabel;
+/// Detected GGUF `general.architecture` (e.g. "qwen4exp", "qwen3", "llama").
+@property (nonatomic, readonly) NSString *modelArchitecture;
+/// YES when the loaded checkpoint uses a Qwen4 / Qwen4exp MoE+PLE architecture.
+@property (nonatomic, readonly) BOOL isQwen4;
+/// Active MoE expert device cache size in MiB (0 = disabled).
+@property (nonatomic, readonly) int32_t activeMoeCacheMB;
+/// YES when lazy on-demand mmap row reads (`LLAMA_LAZY_MODE_ON`) are enabled.
+@property (nonatomic, readonly) BOOL activeLazyMode;
+/// YES when the last generate call rejected an overflowing prompt instead of truncating.
+@property (nonatomic, readonly) BOOL lastContextOverflow;
+
+- (void)generate:(NSString *)prompt
+       maxTokens:(int)maxTokens
+      temperature:(float)temperature
+             topP:(float)topP
+             topK:(int)topK
+    allowTruncate:(BOOL)allowTruncate
+          onToken:(void (^)(NSString *piece))onToken
+       completion:(void (^)(int promptTokens, int cachedTokens, int generatedTokens, BOOL stopped, BOOL overflow))completion;
 
 - (void)generate:(NSString *)prompt
        maxTokens:(int)maxTokens
