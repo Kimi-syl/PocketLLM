@@ -50,23 +50,41 @@ struct SettingsView: View {
                 HStack {
                     Text("Max tokens")
                     Spacer()
-                    Text("\(settings.maxTokens)")
+                    Text(settings.unlimitedMaxTokens ? "Unlimited (until EOS / ctx)" : "\(settings.maxTokens)")
                         .font(.callout.monospacedDigit().weight(.semibold))
+                        .foregroundStyle(settings.unlimitedMaxTokens ? Color.accentColor : Color.primary)
+                    Button {
+                        settings.unlimitedMaxTokens.toggle()
+                    } label: {
+                        Label("Unlimited", systemImage: "infinity")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .tint(settings.unlimitedMaxTokens ? .accentColor : .secondary)
                 }
                 Slider(
                     value: maxTokensBinding,
                     in: Double(AppSettings.maxTokensMin)...Double(AppSettings.maxTokensMax),
                     step: Double(AppSettings.maxTokensStep)
                 )
+                .disabled(settings.unlimitedMaxTokens)
+                .opacity(settings.unlimitedMaxTokens ? 0.45 : 1.0)
                 HStack(spacing: 8) {
                     ForEach(AppSettings.maxTokensPresets, id: \.self) { preset in
                         Button("\(preset / 1024)k") {
+                            settings.unlimitedMaxTokens = false
                             settings.maxTokens = preset
                         }
                         .buttonStyle(.bordered)
                         .controlSize(.mini)
-                        .tint(settings.maxTokens == preset ? .accentColor : .secondary)
+                        .tint(!settings.unlimitedMaxTokens && settings.maxTokens == preset ? .accentColor : .secondary)
                     }
+                    Button("∞") {
+                        settings.unlimitedMaxTokens = true
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    .tint(settings.unlimitedMaxTokens ? .accentColor : .secondary)
                 }
             }
             VStack(alignment: .leading) {

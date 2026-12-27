@@ -94,23 +94,41 @@ struct KimiAgentView: View {
                             Text("Max Output Tokens")
                                 .font(.caption)
                             Spacer()
-                            Text("\(settings.maxTokens)")
+                            Text(settings.unlimitedMaxTokens ? "∞ Unlimited" : "\(settings.maxTokens)")
                                 .font(.caption.monospacedDigit().weight(.semibold))
+                                .foregroundStyle(settings.unlimitedMaxTokens ? Color.accentColor : Color.primary)
+                            Button {
+                                settings.unlimitedMaxTokens.toggle()
+                            } label: {
+                                Label("Unlimit", systemImage: "infinity")
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .tint(settings.unlimitedMaxTokens ? .accentColor : .secondary)
                         }
                         Slider(
                             value: maxTokensBinding,
                             in: Double(AppSettings.maxTokensMin)...Double(AppSettings.maxTokensMax),
                             step: Double(AppSettings.maxTokensStep)
                         )
+                        .disabled(settings.unlimitedMaxTokens)
+                        .opacity(settings.unlimitedMaxTokens ? 0.45 : 1.0)
                         HStack(spacing: 6) {
                             ForEach(AppSettings.maxTokensPresets, id: \.self) { preset in
                                 Button("\(preset / 1024)k") {
+                                    settings.unlimitedMaxTokens = false
                                     settings.maxTokens = preset
                                 }
                                 .buttonStyle(.bordered)
                                 .controlSize(.mini)
-                                .tint(settings.maxTokens == preset ? .accentColor : .secondary)
+                                .tint(!settings.unlimitedMaxTokens && settings.maxTokens == preset ? .accentColor : .secondary)
                             }
+                            Button("∞") {
+                                settings.unlimitedMaxTokens = true
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.mini)
+                            .tint(settings.unlimitedMaxTokens ? .accentColor : .secondary)
                         }
                     }
                     Picker("MoE Expert Cache", selection: $settings.moeCacheMB) {

@@ -51,6 +51,7 @@ final class AppSettings: ObservableObject {
     @Published var loadMtp: Bool
     @Published var keepAliveAudio: Bool
     @Published var maxTokens: Int
+    @Published var unlimitedMaxTokens: Bool
     @Published var temperature: Double
     @Published var topP: Double
     @Published var topK: Int
@@ -87,9 +88,15 @@ final class AppSettings: ObservableObject {
         let topK: Int32
     }
 
+    /// Effective output token limit (`0` signals Unlimited across all engines:
+    /// generate until EOS or full context window remaining).
+    var effectiveMaxTokens: Int {
+        unlimitedMaxTokens ? 0 : maxTokens
+    }
+
     var sampling: Sampling {
         Sampling(
-            maxTokens: maxTokens,
+            maxTokens: effectiveMaxTokens,
             maxKVSize: contextSize,
             temperature: Float(temperature),
             topP: Float(topP),
@@ -139,6 +146,7 @@ final class AppSettings: ObservableObject {
         static let loadMtp = "settings.loadMtp"
         static let keepAliveAudio = "settings.keepAliveAudio"
         static let maxTokens = "settings.maxTokens"
+        static let unlimitedMaxTokens = "settings.unlimitedMaxTokens"
         static let temperature = "settings.temperature"
         static let topP = "settings.topP"
         static let topK = "settings.topK"
@@ -172,6 +180,7 @@ final class AppSettings: ObservableObject {
         loadMtp = defaults.object(forKey: Key.loadMtp) as? Bool ?? false
         keepAliveAudio = defaults.object(forKey: Key.keepAliveAudio) as? Bool ?? true
         maxTokens = defaults.object(forKey: Key.maxTokens) as? Int ?? 4096
+        unlimitedMaxTokens = defaults.object(forKey: Key.unlimitedMaxTokens) as? Bool ?? false
         temperature = defaults.object(forKey: Key.temperature) as? Double ?? 0.8
         topP = defaults.object(forKey: Key.topP) as? Double ?? 0.95
         topK = defaults.object(forKey: Key.topK) as? Int ?? 40
@@ -202,6 +211,7 @@ final class AppSettings: ObservableObject {
         persist($loadMtp, to: Key.loadMtp)
         persist($keepAliveAudio, to: Key.keepAliveAudio)
         persist($maxTokens, to: Key.maxTokens)
+        persist($unlimitedMaxTokens, to: Key.unlimitedMaxTokens)
         persist($temperature, to: Key.temperature)
         persist($topP, to: Key.topP)
         persist($topK, to: Key.topK)

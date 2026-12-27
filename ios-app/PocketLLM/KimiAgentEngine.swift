@@ -120,7 +120,7 @@ final class KimiAgentEngine: ObservableObject {
     private func ensureHandle() -> OpaquePointer? {
         if let handle {
             let settings = AppSettings.shared
-            let maxOut = min(max(256, settings.contextSize / 2), max(256, settings.maxTokens))
+            let maxOut = settings.unlimitedMaxTokens ? 0 : min(max(256, settings.contextSize / 2), max(256, settings.maxTokens))
             if let raw = kimi_agent_update_limits(
                 handle,
                 UInt32(max(1024, settings.contextSize)),
@@ -133,7 +133,7 @@ final class KimiAgentEngine: ObservableObject {
         }
 
         let settings = AppSettings.shared
-        let maxOut = min(max(256, settings.contextSize / 2), max(256, settings.maxTokens))
+        let maxOut = settings.unlimitedMaxTokens ? 0 : min(max(256, settings.contextSize / 2), max(256, settings.maxTokens))
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let modelLabel = LocalEngine.shared.loadedModelName
         let created = workspaceURL.path.withCString { wsPtr in
@@ -490,9 +490,10 @@ final class KimiAgentEngine: ObservableObject {
         }
 
         let tools = (obj["tools"] as? [[String: Any]]) ?? []
-        let maxTokens = (obj["max_tokens"] as? Int) ?? AppSettings.shared.maxTokens
-        let temperature = Float((obj["temperature"] as? Double) ?? AppSettings.shared.temperature)
         let settings = AppSettings.shared
+        let requestedMax = (obj["max_tokens"] as? Int) ?? settings.effectiveMaxTokens
+        let maxTokens = settings.unlimitedMaxTokens ? 0 : requestedMax
+        let temperature = Float((obj["temperature"] as? Double) ?? settings.temperature)
 
         // Build deterministic chat pairs keeping the system prompt + sorted tool
         // manifest byte-identical across every turn in an epoch so LlamaBridge's

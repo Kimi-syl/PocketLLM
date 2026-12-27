@@ -861,8 +861,9 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
         std::string pending;
         bool cancelled = false;
         int nGenerated = 0;
-        const int HARD_CAP = 2048;
-        int effectiveMax = maxTokens < 0 ? 0 : (maxTokens > HARD_CAP ? HARD_CAP : maxTokens);
+        const int remainingCtx = std::max(0, nCtx - nPrompt);
+        // maxTokens <= 0 means Unlimited: generate until EOS or context window full.
+        int effectiveMax = (maxTokens <= 0) ? remainingCtx : std::min(maxTokens, remainingCtx);
 
         auto emitPiece = [&](llama_token tok) {
             std::vector<char> pieceBuf(64);

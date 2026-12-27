@@ -119,7 +119,7 @@ final class MLXEngine: ObservableObject {
                     // GenerateParameters has no top-k, only temperature and
                     // top-p, so that setting is llama.cpp-only by necessity.
                     let parameters = GenerateParameters(
-                        maxTokens: sampling.maxTokens,
+                        maxTokens: sampling.maxTokens > 0 ? sampling.maxTokens : nil,
                         maxKVSize: sampling.maxKVSize,
                         temperature: sampling.temperature,
                         topP: sampling.topP)

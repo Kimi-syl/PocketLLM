@@ -330,7 +330,13 @@ fn make_local_config(
     auto_compact_pct: u8,
 ) -> Config {
     let ctx = max_context_tokens.max(1024);
-    let reserve = reserve_output_tokens.clamp(256, ctx / 2);
+    let unlimited = reserve_output_tokens == 0;
+    let reserve = if unlimited {
+        256
+    } else {
+        reserve_output_tokens.clamp(256, ctx / 2)
+    };
+    let max_out = if unlimited { 0 } else { reserve as u32 };
     let route = RouteConfig {
         name: "on-device".into(),
         base_url: "local://pocketllm".into(),
@@ -340,7 +346,7 @@ fn make_local_config(
         enabled: true,
         priority: 1,
         context_window: ctx,
-        max_output_tokens: reserve.min(4096) as u32,
+        max_output_tokens: max_out,
         headers: Default::default(),
         quota: Default::default(),
         extra_body: Default::default(),
@@ -352,7 +358,7 @@ fn make_local_config(
             max_turns: 12,
             max_context_tokens: ctx,
             reserve_output_tokens: reserve,
-            max_output_tokens: reserve.min(4096) as u32,
+            max_output_tokens: max_out,
             max_tool_result_chars: max_tool_result_chars.clamp(512, 16_000),
             max_history_excerpt_chars: 1_000,
             recent_turns: recent_turns.clamp(1, 12),
@@ -443,13 +449,20 @@ pub unsafe extern "C" fn kimi_agent_update_limits(
         return err_json("null handle");
     };
     let ctx = (max_context_tokens as usize).max(1024);
-    let reserve = (reserve_output_tokens as usize).clamp(256, ctx / 2);
+    let unlimited = reserve_output_tokens == 0;
+    let reserve = if unlimited {
+        256
+    } else {
+        (reserve_output_tokens as usize).clamp(256, ctx / 2)
+    };
+    let max_out = if unlimited { 0 } else { reserve as u32 };
     h.harness.config.harness.max_context_tokens = ctx;
     h.harness.config.harness.reserve_output_tokens = reserve;
+    h.harness.config.harness.max_output_tokens = max_out;
     h.harness.config.harness.auto_compact_pct = auto_compact_pct.clamp(40, 95);
     if let Some(route) = h.harness.config.routes.first_mut() {
         route.context_window = ctx;
-        route.max_output_tokens = reserve.min(4096) as u32;
+        route.max_output_tokens = max_out;
     }
     ok_json(json!({
         "max_context_tokens": ctx,

@@ -287,8 +287,9 @@ final class LocalOpenAIServer: ObservableObject {
         let stream = (json["stream"] as? Bool) ?? false
         let requestedMax = (json["max_tokens"] as? Int)
             ?? (json["max_completion_tokens"] as? Int)
-            ?? settings.maxTokens
-        let maxTokens = max(1, min(settings.contextSize, requestedMax))
+            ?? settings.effectiveMaxTokens
+        // 0 = unlimited (generate until EOS or full remaining context).
+        let maxTokens = requestedMax <= 0 ? 0 : min(settings.contextSize, requestedMax)
         let temperature = Float((json["temperature"] as? Double) ?? settings.temperature)
         let topP = Float((json["top_p"] as? Double) ?? settings.topP)
         let topK = Int32((json["top_k"] as? Int) ?? settings.topK)
@@ -355,7 +356,8 @@ final class LocalOpenAIServer: ObservableObject {
                     self.sendSSE(deltaChunk, on: connection)
                 }
 
-                let finishReason = result.overflow ? "length" : (result.generatedTokens >= maxTokens ? "length" : "stop")
+                let hitLimit = maxTokens > 0 && result.generatedTokens >= maxTokens
+                let finishReason = (result.overflow || hitLimit) ? "length" : "stop"
                 let doneChunk: [String: Any] = [
                     "id": completionId,
                     "object": "chat.completion.chunk",
@@ -390,7 +392,8 @@ final class LocalOpenAIServer: ObservableObject {
                     ])
                     return
                 }
-                let finishReason = result.generatedTokens >= maxTokens ? "length" : "stop"
+                let hitLimit = maxTokens > 0 && result.generatedTokens >= maxTokens
+                let finishReason = (result.overflow || hitLimit) ? "length" : "stop"
                 self.sendJSON(on: connection, status: "200 OK", object: [
                     "id": completionId,
                     "object": "chat.completion",
