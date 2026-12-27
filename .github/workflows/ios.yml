@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "engine/**"
       - "ios-app/**"
       - "kimi-harness/**"
       - "core/**"
@@ -13,6 +14,7 @@ on:
       - ".github/workflows/ios.yml"
   pull_request:
     paths:
+      - "engine/**"
       - "ios-app/**"
       - "kimi-harness/**"
       - "core/**"
@@ -42,6 +44,8 @@ env:
   # on-demand mmap PLE table loading (`LLAMA_LAZY_MODE_ON`), `moe_cache_size`,
   # and `mtmd_helper_init_opt_default()`.
   LLAMA_COMMIT: 9835ebd03ce75497e8c6ab04397d1ef4a5c47ebe
+  # Standalone Rust + Metal Qwen4/DFlash2 engine pinned to an audited commit SHA.
+  POCKETMOE_COMMIT: 44b90699f28a141f5da94e1a4a0164095c33f095
   # Image generation engine. Pinned like llama.cpp so both platforms
   # build the same code.
   # e6370bf093c = upstream "perf: avoid redundant MOSS QKV and value layout
@@ -146,7 +150,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-
 
-      # llama.cpp source plus both CMake trees.
+      # llama.cpp source plus both CMake trees (keyed on PocketMoE engine patches too).
       - name: Restore llama.cpp source and cmake builds
         uses: actions/cache/restore@v4
         with:
@@ -154,9 +158,10 @@ jobs:
             ci-llama
             build-ios-sim
             build-ios-dev
-          key: ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-xcode${{ hashFiles('.github/workflows/ios.yml') }}
+          key: ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-pocketmoe-${{ hashFiles('.github/workflows/ios.yml', 'engine/prepare.py', 'engine/residency.hpp', 'engine/cpu-decode.inc') }}
           restore-keys: |
-            ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-xcode${{ hashFiles('.github/workflows/ios.yml') }}
+            ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-pocketmoe-
+            ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-xcode
 
       # Gradle: dependency cache, wrapper, and the Kotlin/Native toolchain that
       # konan downloads. The restore-key fallback (no trailing hash) keeps the
@@ -214,10 +219,17 @@ jobs:
           mkdir -p ios-app/Frameworks
           cp -R core/build/XCFrameworks/Release/PocketLLMKit.xcframework ios-app/Frameworks/
 
-      # The Phonon runtime is a ~50 MB prebuilt static library, kept out of git
-      # for the same reason llama.cpp and stable-diffusion.cpp are. It is pinned
-      # by the checksum upstream's Package.swift uses for this release.
-      - name: Fetch Phonon Core ML runtime
+      # The Phonon runtime (~50 MB) + prebundled Apache-2.0 Phonon 31M English
+      # Core ML bundle (~137 MB) are fetched and cached out of git.
+      - name: Restore Phonon runtime and 31M model bundle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios-app/PhononCore
+            ios-app/PhononModels
+          key: ${{ runner.os }}-phonon-${{ hashFiles('ios-app/fetch-phonon-core.sh') }}
+
+      - name: Fetch Phonon Core ML runtime and prebundled 31M model
         run: |
           cd ios-app && ./fetch-phonon-core.sh
 
@@ -232,6 +244,18 @@ jobs:
           IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build --release --manifest-path kimi-harness/Cargo.toml --target aarch64-apple-ios -p kimi-ffi
           mkdir -p ios-app/KimiHarnessCore/lib
           cp kimi-harness/target/aarch64-apple-ios/release/libkimi_ffi.a ios-app/KimiHarnessCore/lib/libkimi_ffi.a
+
+      - uses: actions/checkout@v4
+        with:
+          repository: Kimi-syl/PocketMoE
+          ref: ${{ env.POCKETMOE_COMMIT }}
+          path: pocketmoe-source
+          persist-credentials: false
+      - name: Build independent PocketMoE library for the device
+        run: |
+          bash ios-app/build-pocketmoe.sh pocketmoe-source
+          echo "PMOE_SWIFT_FLAGS=POCKETMOE_STANDALONE" >> "$GITHUB_ENV"
+          echo "PMOE_ARCHIVE=$GITHUB_WORKSPACE/ios-app/PocketMoECore/lib/libpocketmoe.a" >> "$GITHUB_ENV"
 
       - name: Generate Xcode project
         run: |
@@ -257,33 +281,30 @@ jobs:
           # already provides it, so this only runs on a miss.
           test -d ci-llama/.git || git clone --filter=blob:none https://github.com/ggml-org/llama.cpp ci-llama
           git -C ci-llama fetch --depth 1 origin "$LLAMA_COMMIT" || true
-          git -C ci-llama checkout "$LLAMA_COMMIT" 2>/dev/null || git -C ci-llama checkout -f FETCH_HEAD
+          git -C ci-llama checkout -f "$LLAMA_COMMIT" 2>/dev/null || git -C ci-llama checkout -f FETCH_HEAD
+          # Apply PocketMoE hooks (working-set-adaptive MoE cache residency +
+          # single/small-batch tiled MoE CPU decode + disabled cold-start warmup).
+          python3 engine/prepare.py ci-llama
           cmake -S ci-llama -B build-ios-dev \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES="arm64" -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF \
-            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DGGML_OPENMP=OFF \
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_COMMON=ON \
+            -DLLAMA_OPENSSL=OFF -DGGML_OPENMP=OFF \
             -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_MTMD=ON -DMTMD_VIDEO=OFF
-          cmake --build build-ios-dev --target llama ggml ggml-base ggml-cpu ggml-metal mtmd -j3
+          cmake --build build-ios-dev --target llama llama-common llama-common-base ggml ggml-base ggml-cpu ggml-metal mtmd -j3
 
           mkdir -p ios-app/llama-libs-device
           libtool -static -o ios-app/llama-libs-device/libpocketllm_ios.a $(find build-ios-dev -name "*.a" | sort)
 
           # Headers come from the same source tree as the archive, and are
-          # shared with the app target through HEADER_SEARCH_PATHS. They used
-          # to be copied inside the simulator step; with that step gone this is
-          # the only copy, so removing it would leave the app with no llama.h.
-          # The mkdir used to live in the simulator step alongside these copies;
-          # dropping that step dropped it too, and set -e turned the missing
-          # destination into a failed build rather than a silent skip.
+          # shared with the app target through HEADER_SEARCH_PATHS.
           mkdir -p ios-app/llama-headers ios-app/llama-libs-device
-          cp ci-llama/include/llama.h ios-app/llama-headers/
+          cp ci-llama/include/*.h ios-app/llama-headers/
           cp ci-llama/ggml/include/*.h ios-app/llama-headers/
-          # mtmd lives in tools/, not include/, and had no copy of its own -- the
-          # simulator step used to carry it behind `|| true`, which would have
-          # hidden its absence. No `|| true` here: a missing mtmd.h must fail the
-          # build rather than surface as `file not found` inside LlamaBridge.mm.
+          cp ci-llama/common/common.h ci-llama/common/speculative.h ios-app/llama-headers/
+          # mtmd lives in tools/, not include/; no `|| true` so missing headers fail fast.
           cp ci-llama/tools/mtmd/*.h ios-app/llama-headers/
           find build-ios-dev -name "ggml-version.h" -exec cp {} ios-app/llama-headers/ \; || true
 
@@ -382,6 +403,7 @@ jobs:
             -destination "generic/platform=iOS" \
             -configuration Release -derivedDataPath build-device \
             build CODE_SIGNING_ALLOWED=NO \
+              PMOE_SWIFT_FLAGS="${PMOE_SWIFT_FLAGS:-}" PMOE_ARCHIVE="${PMOE_ARCHIVE:-}" \
             LIBRARY_SEARCH_PATHS="\$(SRCROOT)/llama-libs-device \$(SRCROOT)/sd-libs-device"
 
       - name: Package unsigned .ipa
@@ -481,7 +503,7 @@ jobs:
             ci-llama
             build-ios-sim
             build-ios-dev
-          key: ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-xcode${{ hashFiles('.github/workflows/ios.yml') }}
+          key: ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-pocketmoe-${{ hashFiles('.github/workflows/ios.yml', 'engine/prepare.py', 'engine/residency.hpp', 'engine/cpu-decode.inc') }}
 
       - name: Save Gradle and Kotlin/Native
         if: always()

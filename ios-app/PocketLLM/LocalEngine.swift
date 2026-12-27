@@ -1,7 +1,7 @@
 import Foundation
 import UIKit
 
-/// On-device inference using the llama.cpp ObjC++ bridge.
+/// On-device inference through the selected local backend.
 final class LocalEngine: ObservableObject {
     /// Shared instance so Chat and Kimi Agent reuse the same loaded model and KV cache.
     static let shared = LocalEngine()
@@ -26,6 +26,16 @@ final class LocalEngine: ObservableObject {
     @Published private(set) var isQwen4Model: Bool = false
     /// Active MoE expert device cache size in MiB.
     @Published private(set) var activeMoeCacheMB: Int = 0
+    /// Active CPU share of MoE cache misses run concurrently with Metal GPU.
+    @Published private(set) var activeMoeCpuShare: Double = 0
+    /// Effective CPU threads after reserving spare cores for Metal+CPU overlap.
+    @Published private(set) var activeThreads: Int = 0
+    /// True when a companion DFlash / DFlash2 speculative drafter is active.
+    @Published private(set) var usingDFlash: Bool = false
+    /// Filename of the loaded DFlash draft GGUF, if any.
+    @Published private(set) var dflashName: String?
+    /// Last turn's average tokens produced per target forward pass (1.0 without DFlash).
+    @Published private(set) var lastDraftAcceptLen: Double = 1.0
     /// True when lazy on-demand mmap row reads (`LLAMA_LAZY_MODE_ON`) are enabled.
     @Published private(set) var activeLazyMode: Bool = true
 
@@ -35,6 +45,18 @@ final class LocalEngine: ObservableObject {
     static let allLayers = 999
 
     private var context: LlamaContext?
+    #if POCKETMOE_STANDALONE
+    private var standalone: PocketMoEEngine?
+
+    func publishPocketStats(_ stats: PmoeStats) {
+        lastTTFT = Double(stats.first_token_us) / 1_000_000
+        lastTokensPerSecond = stats.decode_us == 0 ? 0 : Double(stats.generated) * 1_000_000 / Double(stats.decode_us)
+        lastTokenCount = Int(stats.generated)
+        lastCachedTokens = Int(stats.cached)
+        lastDraftAcceptLen = stats.rounds == 0 ? 1 : 1 + Double(stats.accepted) / Double(stats.rounds)
+    }
+    func checkpointPocketMoE() { standalone?.checkpointOnExpiration() }
+    #endif
 
     /// YES when a companion mmproj loaded and reported image support. Gate the
     /// attachment UI on this, not on the model's filename.
@@ -66,12 +88,17 @@ final class LocalEngine: ObservableObject {
     /// Called from the coordinator under the hand-off lock, so it must actually
     /// release the GPU before returning rather than scheduling the free.
     func unload() {
-        guard context != nil else { return }
+        guard isReady else { return }
+        #if POCKETMOE_STANDALONE
+        standalone?.drain()
+        standalone = nil
+        #endif
+        let hadLlama = context != nil
         context = nil
         // The context free releases the model's buffers; the backend free
         // releases the ggml-Metal device itself, which is what the image engine
         // needs gone before it creates its own.
-        LlamaBackendFree()
+        if hadLlama { LlamaBackendFree() }
         releaseSecurityScope()
         appLog("unloaded so the image engine can take the GPU", source: "llama")
         // @Published mutations must reach SwiftUI on the main thread; the free
@@ -79,6 +106,11 @@ final class LocalEngine: ObservableObject {
         DispatchQueue.main.async {
             self.supportsVision = false
             self.mmprojName = nil
+            self.usingDFlash = false
+            self.dflashName = nil
+            self.lastDraftAcceptLen = 1.0
+            self.activeMoeCpuShare = 0
+            self.activeThreads = 0
             self.state = "no model loaded"
         }
     }
@@ -94,8 +126,14 @@ final class LocalEngine: ObservableObject {
         state = "loading…"
         supportsVision = false
         mmprojName = nil
+        usingDFlash = false
+        dflashName = nil
+        lastDraftAcceptLen = 1.0
         appLog("loading…", source: "llama")
-        LlamaGlobalInit()
+        #if POCKETMOE_STANDALONE
+        standalone?.drain()
+        standalone = nil
+        #endif
         // Release the image engine first: its ggml-Metal copy must be gone before
         // llama builds its context, or llama_init_from_model aborts in
         // ggml_metal_buffer_is_shared.
@@ -107,20 +145,57 @@ final class LocalEngine: ObservableObject {
         let effectiveKV = kvCacheType ?? Int32(AppSettings.shared.kvCacheType)
         let settings = AppSettings.shared
         let header = GGUFHeader.read(url)
+        let dflashURL = settings.enableDFlash ? Self.companionDFlash(for: url) : nil
+        #if POCKETMOE_STANDALONE
+        if PocketMoEEngine.requested, header?.architecture == "qwen4exp",
+           Self.companionMmproj(for: url) == nil {
+            context = nil
+            do {
+                let adaptive = !UserDefaults.standard.bool(forKey: "settings.fixedPocketDraft")
+                let engine = try PocketMoEEngine(url: url, draft: dflashURL, context: Int(contextSize),
+                    cacheMiB: settings.moeCacheMB, draftMax: adaptive ? 0 : settings.draftMax)
+                standalone = engine
+                modelArchitecture = "qwen4exp"
+                isQwen4Model = true
+                loadedModelName = url.lastPathComponent
+                kvCacheLabel = "Q4_0"
+                usingDFlash = engine.draftName != nil
+                dflashName = engine.draftName
+                activeMoeCacheMB = engine.cacheMiB
+                activeMoeCpuShare = 0
+                activeThreads = 0
+                activeLazyMode = false
+                lastCachedTokens = 0
+                state = "\(loadedModelName) · PocketMoE Metal · ctx \(engine.capacity) · greedy"
+            } catch {
+                releaseSecurityScope()
+                state = "PocketMoE load failed: \(error.localizedDescription)"
+            }
+            appLog(state, source: "PocketMoE")
+            return
+        }
+        #endif
+        LlamaGlobalInit()
         if header?.isQwen4 == true {
-            appLog("detected Qwen4 architecture (\(header?.architecture ?? "qwen4")) — using lazy mmap + PLE on CPU + MoE cache \(settings.moeCacheMB) MB", source: "llama")
+            let moeDesc = settings.moeCacheMB < 0 ? "auto" : "\(settings.moeCacheMB) MB"
+            appLog("detected Qwen4 architecture (\(header?.architecture ?? "qwen4")) — PocketMoE lazy mmap + PLE/experts on CPU + MoE cache \(moeDesc) + CPU share \(Int(settings.moeCacheCpuShare * 100))% + DFlash \(dflashURL?.lastPathComponent ?? "none")", source: "llama")
         }
         do {
+            // 512 batch keeps Metal/CPU compute scratch compact at 96k context
+            // while saturating M2 GPU prefill.
             let ctx = try LlamaContext(modelPath: url.path,
                                        contextSize: contextSize,
-                                       batchSize: 2048,
+                                       batchSize: 512,
                                        threads: Int32(threads),
                                        nGpuLayers: Int32(gpuLayers),
                                        kvCacheType: effectiveKV,
                                        lazyMode: settings.lazyMode,
                                        pleOnCpu: settings.pleOnCpu,
                                        moeCacheMB: Int32(settings.moeCacheMB),
-                                       loadMtp: settings.loadMtp)
+                                       moeCacheCpuShare: Float(settings.moeCacheCpuShare),
+                                       loadMtp: settings.loadMtp,
+                                       dflashPath: dflashURL?.path,
+                                       draftMax: Int32(settings.draftMax))
             context = ctx
             let backend = ctx.usingGpu ? "Metal" : "CPU"
             kvCacheLabel = ctx.kvCacheLabel
@@ -128,9 +203,15 @@ final class LocalEngine: ObservableObject {
             modelArchitecture = ctx.modelArchitecture
             isQwen4Model = ctx.isQwen4
             activeMoeCacheMB = Int(ctx.activeMoeCacheMB)
+            activeMoeCpuShare = Double(ctx.activeMoeCpuShare)
+            activeThreads = Int(ctx.activeThreads)
+            usingDFlash = ctx.usingDFlash
+            dflashName = ctx.usingDFlash ? dflashURL?.lastPathComponent : nil
             activeLazyMode = ctx.activeLazyMode
             lastCachedTokens = 0
-            let qwenTag = ctx.isQwen4 ? " · Qwen4 lazy=\(ctx.activeLazyMode ? "on" : "auto") moe=\(ctx.activeMoeCacheMB)M" : ""
+            let cpuTag = ctx.activeMoeCpuShare > 0 ? "+\(Int(ctx.activeMoeCpuShare * 100))%CPU(\(ctx.activeThreads)t)" : ""
+            let dflashTag = ctx.usingDFlash ? " · DFlash(\(settings.draftMax))" : ""
+            let qwenTag = ctx.isQwen4 ? " · PocketMoE \(ctx.activeMoeCacheMB)M\(cpuTag)\(dflashTag)" : dflashTag
             state = "\(url.lastPathComponent) · \(backend) · ctx \(ctx.contextLength()) · KV \(ctx.kvCacheLabel)\(qwenTag)"
             appLog(state, source: "llama")
 
@@ -165,9 +246,17 @@ final class LocalEngine: ObservableObject {
         }
     }
 
-    var isReady: Bool { context != nil }
+    var isReady: Bool {
+        #if POCKETMOE_STANDALONE
+        if standalone != nil { return true }
+        #endif
+        return context != nil
+    }
 
     func clearKVCache() {
+        #if POCKETMOE_STANDALONE
+        standalone?.clear()
+        #endif
         context?.clearKVCache()
         DispatchQueue.main.async {
             self.lastCachedTokens = 0
@@ -196,6 +285,11 @@ final class LocalEngine: ObservableObject {
         topK: Int32,
         onToken: ((String) -> Void)? = nil
     ) -> AgentTurnResult {
+        #if POCKETMOE_STANDALONE
+        if let standalone {
+            return standalone.agent(prompt, maxTokens: maxTokens, emit: onToken ?? { _ in })
+        }
+        #endif
         guard let ctx = context else {
             return AgentTurnResult(
                 ok: false, text: "", promptTokens: 0, cachedTokens: 0,
@@ -207,7 +301,6 @@ final class LocalEngine: ObservableObject {
         let lock = NSLock()
         var buffer = ""
         var firstTokenAt: DispatchTime?
-        var tokenCount = 0
         let started = DispatchTime.now()
         var out = AgentTurnResult(
             ok: false, text: "", promptTokens: 0, cachedTokens: 0,
@@ -224,7 +317,6 @@ final class LocalEngine: ObservableObject {
         ) { piece in
             lock.lock()
             buffer.append(piece)
-            tokenCount += 1
             if firstTokenAt == nil { firstTokenAt = DispatchTime.now() }
             lock.unlock()
             onToken?(piece)
@@ -232,19 +324,22 @@ final class LocalEngine: ObservableObject {
             lock.lock()
             let finalText = buffer
             let first = firstTokenAt
-            let count = tokenCount
             lock.unlock()
 
             let ended = DispatchTime.now()
             let ttft = first.map { Double($0.uptimeNanoseconds - started.uptimeNanoseconds) / 1e9 } ?? 0
             let window = first.map { Double(ended.uptimeNanoseconds - $0.uptimeNanoseconds) / 1e9 } ?? 0
-            let rate = window > 0 ? Double(count) / window : 0
+            // Use exact native token count from LlamaBridge (not UTF-8 piece callbacks).
+            let exactTokens = Int(generatedTokens)
+            let rate = window > 0 ? Double(exactTokens) / window : 0
+            let acceptLen = Double(ctx.lastAcceptLength)
 
             DispatchQueue.main.async {
                 self.lastTTFT = ttft
                 self.lastTokensPerSecond = rate
-                self.lastTokenCount = Int(generatedTokens)
+                self.lastTokenCount = exactTokens
                 self.lastCachedTokens = Int(cachedTokens)
+                self.lastDraftAcceptLen = acceptLen
             }
             out = AgentTurnResult(
                 ok: !overflow && (promptTokens > 0 || generatedTokens > 0),
@@ -263,7 +358,10 @@ final class LocalEngine: ObservableObject {
     }
 
     func applyTemplate(pairs: [[String]]) -> String? {
-        context?.applyTemplate(pairs)
+        #if POCKETMOE_STANDALONE
+        if standalone != nil { return PocketMoEEngine.template(pairs) }
+        #endif
+        return context?.applyTemplate(pairs)
     }
 
     /// Attaches a projector the user picked by hand, for the case where the
@@ -340,6 +438,30 @@ final class LocalEngine: ObservableObject {
         }
     }
 
+    /// Finds a companion DFlash / DFlash2 speculative draft GGUF next to the
+    /// model or in a sibling `MTP/` folder (Unsloth Qwen4 repo layout).
+    nonisolated static func companionDFlash(for modelURL: URL) -> URL? {
+        let dir = modelURL.deletingLastPathComponent()
+        let parent = dir.deletingLastPathComponent()
+        let candidateDirs = [
+            dir,
+            dir.appendingPathComponent("MTP", isDirectory: true),
+            parent.appendingPathComponent("MTP", isDirectory: true),
+            parent,
+        ]
+        for folder in candidateDirs {
+            let entries = (try? FileManager.default.contentsOfDirectory(
+                at: folder, includingPropertiesForKeys: nil)) ?? []
+            if let hit = entries.first(where: { url in
+                let n = url.lastPathComponent.lowercased()
+                return n.hasSuffix(".gguf") && (n.contains("dflash") || n.contains("dspark"))
+            }) {
+                return hit
+            }
+        }
+        return nil
+    }
+
     /// One image+text turn on the vision path, when an mmproj is loaded.
     ///
     /// Takes a URL rather than a UIImage because the bridge reads the file
@@ -387,8 +509,14 @@ final class LocalEngine: ObservableObject {
                   sampling: AppSettings.Sampling,
                   onToken: @escaping (String) -> Void,
                   done: @escaping () -> Void) {
-        guard let ctx = context else { return }
         let pairs: [[String]] = messages.map { [$0.role, $0.content] }
+        #if POCKETMOE_STANDALONE
+        if let standalone {
+            standalone.chat(PocketMoEEngine.template(pairs), maxTokens: Int(sampling.maxTokens), emit: onToken, done: done)
+            return
+        }
+        #endif
+        guard let ctx = context else { done(); return }
         guard let prompt = ctx.applyTemplate(pairs) else {
             done()
             return
@@ -401,7 +529,6 @@ final class LocalEngine: ObservableObject {
         let started = DispatchTime.now()
         let lock = NSLock()
         var firstTokenAt: DispatchTime?
-        var tokenCount = 0
 
         ctx.generate(prompt,
                      maxTokens: Int32(sampling.maxTokens),
@@ -410,14 +537,12 @@ final class LocalEngine: ObservableObject {
                      topK: Int32(sampling.topK),
                      allowTruncate: true) { piece in
             lock.lock()
-            tokenCount += 1
             let now = DispatchTime.now()
             if firstTokenAt == nil { firstTokenAt = now }
             lock.unlock()
             onToken(piece)
-        } completion: { _, cachedTokens, _, _, _ in
+        } completion: { _, cachedTokens, generatedTokens, _, _ in
             lock.lock()
-            let count = tokenCount
             let first = firstTokenAt
             lock.unlock()
 
@@ -428,19 +553,26 @@ final class LocalEngine: ObservableObject {
             let window = first.map {
                 Double(ended.uptimeNanoseconds - $0.uptimeNanoseconds) / 1_000_000_000
             } ?? 0
-            let rate = window > 0 ? Double(count) / window : 0
+            // Use exact native token count from LlamaBridge (not UTF-8 piece callbacks).
+            let exactTokens = Int(generatedTokens)
+            let rate = window > 0 ? Double(exactTokens) / window : 0
+            let acceptLen = Double(ctx.lastAcceptLength)
 
             DispatchQueue.main.async {
                 self.lastTTFT = ttft
                 self.lastTokensPerSecond = rate
-                self.lastTokenCount = count
+                self.lastTokenCount = exactTokens
                 self.lastCachedTokens = Int(cachedTokens)
+                self.lastDraftAcceptLen = acceptLen
             }
             done()
         }
     }
 
     func stop() {
+        #if POCKETMOE_STANDALONE
+        standalone?.stop()
+        #endif
         context?.stop()
     }
 }

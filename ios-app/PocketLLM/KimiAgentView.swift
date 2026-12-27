@@ -1,9 +1,16 @@
 import SwiftUI
+import PocketLLMKit
 
-/// iPad-adaptive console for the embedded Kimi Harness agent:
-/// displays live prefix-cache hit rates, KV quantization, epoch rollovers,
-/// state capsule, available Jetsam RAM, and local SQLite FTS5 history search.
+/// Unified iPad-adaptive Agent console combining:
+/// - Kimi Harness cache-aware agent (live prefix-cache hits, KV quant, epoch
+///   rollovers, state capsule, Jetsam RAM, SQLite FTS5 history search)
+/// - Experimental Standalone PocketMoE & Qwen4 M2 tuning controls
+/// - Merged AgentKit ToolRouter inspector (`PocketLLMKit.ToolRouter`)
 struct KimiAgentView: View {
+    #if POCKETMOE_STANDALONE
+    @AppStorage("settings.standalonePocketMoE") private var standalone = false
+    @AppStorage("settings.fixedPocketDraft") private var fixedDraft = false
+    #endif
     @ObservedObject private var agent = KimiAgentEngine.shared
     @ObservedObject private var local = LocalEngine.shared
     @ObservedObject private var bg = AgentBackgroundCoordinator.shared
@@ -12,6 +19,21 @@ struct KimiAgentView: View {
     @State private var taskText = ""
     @State private var searchQuery = ""
     @State private var showHistory = false
+    @State private var showToolRouter = false
+    @State private var routerInput = ""
+    @State private var routerEnabled: Set<String> = Set(Self.agentKitTools)
+    @State private var routerResult: String?
+
+    private static let agentKitTools = [
+        "web_search", "read_url", "calculate", "datetime", "run_code", "write_file"
+    ]
+
+    private var maxTokensBinding: Binding<Double> {
+        Binding(
+            get: { Double(min(AppSettings.maxTokensMax, max(AppSettings.maxTokensMin, settings.maxTokens))) },
+            set: { settings.maxTokens = Int($0.rounded()) }
+        )
+    }
 
     var body: some View {
         NavigationSplitView {
@@ -38,8 +60,22 @@ struct KimiAgentView: View {
                     }
                 }
 
-                Section("Cache & Context") {
-                    Button("Apply Qwen4 8GB iPad Preset") {
+                Section {
+                    #if POCKETMOE_STANDALONE
+                    Toggle("Standalone PocketMoE (Experimental)", isOn: $standalone)
+                    if standalone {
+                        Text("Reload a two-shard Qwen4 text model to run the standalone Rust + Metal engine with batched DFlash2 and disk-backed epoch checkpoints. Vision models stay on llama.cpp.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                        if settings.enableDFlash {
+                            Toggle("Override adaptive draft length", isOn: $fixedDraft)
+                            Text(fixedDraft ? "Fixed draft length up to 6 tokens." : "Adaptive draft length auto-tunes between 1 and 6 tokens.")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    #endif
+                    Button("Apply PocketMoE M2 96k Preset") {
                         settings.applyQwen4iPadSafePreset()
                     }
                     .font(.footnote.weight(.semibold))
@@ -53,23 +89,58 @@ struct KimiAgentView: View {
                             Text("\(size / 1024)k").tag(size)
                         }
                     }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            Text("Max Output Tokens")
+                                .font(.caption)
+                            Spacer()
+                            Text("\(settings.maxTokens)")
+                                .font(.caption.monospacedDigit().weight(.semibold))
+                        }
+                        Slider(
+                            value: maxTokensBinding,
+                            in: Double(AppSettings.maxTokensMin)...Double(AppSettings.maxTokensMax),
+                            step: Double(AppSettings.maxTokensStep)
+                        )
+                        HStack(spacing: 6) {
+                            ForEach(AppSettings.maxTokensPresets, id: \.self) { preset in
+                                Button("\(preset / 1024)k") {
+                                    settings.maxTokens = preset
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.mini)
+                                .tint(settings.maxTokens == preset ? .accentColor : .secondary)
+                            }
+                        }
+                    }
                     Picker("MoE Expert Cache", selection: $settings.moeCacheMB) {
                         ForEach(AppSettings.moeCacheChoices, id: \.mb) { choice in
                             Text(choice.label).tag(choice.mb)
                         }
                     }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("CPU/GPU Miss Share: \(Int(settings.moeCacheCpuShare * 100))%")
+                            .font(.caption)
+                        Slider(value: $settings.moeCacheCpuShare, in: 0...0.5, step: 0.05)
+                    }
+                    Toggle("DFlash Speculative", isOn: $settings.enableDFlash)
+                    if settings.enableDFlash {
+                        Stepper("Draft tokens: \(settings.draftMax)", value: $settings.draftMax, in: 1...8)
+                    }
                     Toggle("Lazy mmap (PLE on demand)", isOn: $settings.lazyMode)
                     Toggle("Keep PLE table on CPU", isOn: $settings.pleOnCpu)
                     Toggle("Load MTP head (+2B RAM)", isOn: $settings.loadMtp)
                     Stepper("Auto-compact: \(settings.autoCompactPct)%", value: $settings.autoCompactPct, in: 40...95, step: 5)
-                    Text("KV, lazy mmap & MoE cache apply next time you load a model in Chat.")
+                    Text("Engine, KV, lazy mmap, DFlash & PocketMoE cache apply next time you load a model.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
+                } header: {
+                    Text("PocketMoE Engine & Context")
                 }
 
-                Section("Background & Live Activity") {
+                Section("Background Survival & Live Activity") {
                     Toggle("Silent Audio Keep-Alive", isOn: $settings.keepAliveAudio)
-                    Text("Live Activities show status & deep-link resume, but do NOT prevent iPadOS suspension or Jetsam. When background time expires, the agent auto-checkpoints its state capsule to SQLite. Audio keep-alive is opt-in to extend background runtime.")
+                    Text("Combines ProcessInfo priority assertion, auto-renewing background tasks, Jetsam memory-pressure checkpoints, Live Activities, and optional silent audio keep-alive so long agent runs survive backgrounding.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                     if !bg.lastBackgroundNote.isEmpty {
@@ -78,8 +149,32 @@ struct KimiAgentView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
+
+                Section("AgentKit ToolRouter") {
+                    DisclosureGroup("Inspect Kotlin ToolRouter", isExpanded: $showToolRouter) {
+                        TextField("e.g. What is 23*7+4?", text: $routerInput)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption)
+                        Button("Route Message") { runToolRouter() }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        ForEach(Self.agentKitTools, id: \.self) { tool in
+                            Toggle(tool, isOn: Binding(
+                                get: { routerEnabled.contains(tool) },
+                                set: { if $0 { routerEnabled.insert(tool) } else { routerEnabled.remove(tool) } }
+                            ))
+                            .font(.caption)
+                        }
+                        if let routerResult {
+                            Text(routerResult)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .font(.footnote)
+                }
             }
-            .navigationTitle("Kimi Agent")
+            .navigationTitle("Agent")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -148,6 +243,8 @@ struct KimiAgentView: View {
             metricTile("Context", "\(est) / \(limit)")
             metricTile("Free RAM", "\(agent.availableMemoryMB) MB")
             metricTile("Speed", String(format: "%.1f tok/s", local.lastTokensPerSecond))
+            metricTile("MoE / CPU", local.activeMoeCacheMB > 0 ? "\(local.activeMoeCacheMB)M · \(Int(local.activeMoeCpuShare * 100))%" : "off")
+            metricTile("DFlash", local.usingDFlash ? String(format: "ON (%.2f×)", local.lastDraftAcceptLen) : "off")
             metricTile("Live Act.", bg.liveActivityActive ? "ON" : "idle")
             metricTile("BG Task", bg.backgroundTaskActive ? (bg.keepAliveAudioActive ? "Task+Audio" : "Task") : "idle")
         }
@@ -309,5 +406,19 @@ struct KimiAgentView: View {
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func runToolRouter() {
+        let router = ToolRouter()
+        let category = router.route(
+            userMessage: routerInput,
+            enabledTools: Set(routerEnabled)
+        )
+        if let category {
+            let tools = (category.tools as? [String])?.joined(separator: ", ") ?? "?"
+            routerResult = "routed tools: \(tools)\n\nhint:\n\(category.hint)"
+        } else {
+            routerResult = "no route — the agent answers directly"
+        }
     }
 }

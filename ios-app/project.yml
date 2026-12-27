@@ -51,6 +51,13 @@ targets:
       # without a download. Real-ESRGAN's BSD-3 text ships alongside them.
       - path: Resources
         buildPhase: resources
+      # Prebundled Apache-2.0 Phonon 31M English Core ML model (fetched by
+      # ios-app/fetch-phonon-core.sh). Must be a folder reference so .mlpackage
+      # subtrees and bundle.json keep their relative paths inside the .app.
+      - path: PhononModels/phonon-31m-en
+        type: folder
+        buildPhase: resources
+        optional: true
     dependencies:
       - target: PocketLLMLiveActivity
         embed: true
@@ -85,6 +92,7 @@ targets:
         # arbitrary loads or remote-server mode cannot connect.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        NSLocalNetworkUsageDescription: "PocketLLM hosts an optional local OpenAI-compatible HTTP API so apps on your Wi-Fi network can access your on-device models."
         LSRequiresIPhoneOS: true
         NSSupportsLiveActivities: true
         NSSupportsLiveActivitiesFrequentUpdates: true
@@ -108,15 +116,18 @@ targets:
     settings:
       base:
         TARGETED_DEVICE_FAMILY: "1,2"
+        CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
         # MLX has no x86_64 slice. Apple Silicon runners build the simulator for
         # arm64 anyway (Debug sets ONLY_ACTIVE_ARCH), and this keeps an Intel
         # runner from trying.
         EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
         SWIFT_OBJC_BRIDGING_HEADER: PocketLLM/bridging.h
+        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) POCKET_HAS_DFLASH=1"
         # PhononCore contributes its own include (module.modulemap + ptts.h) and
         # lib directory; the llama/sd paths stay first because those headers are
         # on the hot path for every native bridge file.
-        HEADER_SEARCH_PATHS: "$(SRCROOT)/llama-headers $(SRCROOT)/sd-headers $(SRCROOT)/PhononCore/include $(SRCROOT)/KimiHarnessCore/include"
+        HEADER_SEARCH_PATHS: "$(SRCROOT)/llama-headers $(SRCROOT)/sd-headers $(SRCROOT)/PhononCore/include $(SRCROOT)/KimiHarnessCore/include $(SRCROOT)/PocketMoECore/include"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) $(PMOE_SWIFT_FLAGS)"
         LIBRARY_SEARCH_PATHS: "$(SRCROOT)/llama-libs $(SRCROOT)/sd-libs"
         # So `import PhononCore` and `import KimiHarnessCore` find their C module maps.
         SWIFT_INCLUDE_PATHS: "$(SRCROOT)/PhononCore/include $(SRCROOT)/KimiHarnessCore/include"
@@ -137,7 +148,7 @@ targets:
         # line for the device llama/sd slices, and a command-line setting
         # replaces the project one outright - which made `-lptts_ffi` resolve to
         # nothing. A path is immune to that override.
-        OTHER_LDFLAGS: "-lpocketllm_ios -lsdcpp_ios $(SRCROOT)/PhononCore/lib/libptts_ffi.a $(SRCROOT)/KimiHarnessCore/lib/libkimi_ffi.a -framework Accelerate -framework Metal -framework MetalKit -framework CoreML -framework CoreVideo -framework AVFoundation"
+        OTHER_LDFLAGS: "-lpocketllm_ios -lsdcpp_ios $(SRCROOT)/PhononCore/lib/libptts_ffi.a $(SRCROOT)/KimiHarnessCore/lib/libkimi_ffi.a $(PMOE_ARCHIVE) -framework Accelerate -framework Metal -framework MetalKit -framework CoreML -framework CoreVideo -framework AVFoundation"
 
   PocketLLMLiveActivity:
     type: app-extension
@@ -157,6 +168,7 @@ targets:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: ai.pocketllm.PocketLLM.LiveActivity
         TARGETED_DEVICE_FAMILY: "1,2"
+        CLANG_CXX_LANGUAGE_STANDARD: "gnu++17"
         GENERATE_INFOPLIST_FILE: NO
         SKIP_INSTALL: YES
         SWIFT_VERSION: "5.10"

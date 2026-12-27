@@ -12,19 +12,27 @@ final class AppSettings: ObservableObject {
 
     /// Context sizes offered as presets rather than a free number: the KV cache
     /// grows with the context, and on an iPad that is the first thing to get the
-    /// app killed for memory. Pair 32k–65k presets with Q8_0 or Q4_0 KV cache.
-    static let contextChoices = [1024, 2048, 4096, 8192, 16384, 32768, 49152, 65536]
+    /// app killed for memory. Pair 48k–96k presets with Q4_0 KV cache.
+    static let contextChoices = [1024, 2048, 4096, 8192, 16384, 32768, 49152, 65536, 98304]
+
+    /// Slider bounds and quick presets for max output tokens per turn (sized for
+    /// long agent coding / tool-calling responses).
+    static let maxTokensMin = 256
+    static let maxTokensMax = 32768
+    static let maxTokensStep = 256
+    static let maxTokensPresets = [1024, 4096, 8192, 16384, 32768]
 
     /// KV cache quantization presets matching LlamaBridge: 0=F16, 1=Q8_0, 2=Q4_0.
     static let kvCacheChoices: [(id: Int, label: String)] = [
-        (2, "Q4_0 (~256 MB @ 50k)"),
-        (1, "Q8_0 (~512 MB @ 50k)"),
-        (0, "F16 (~1.02 GB @ 50k)"),
+        (2, "Q4_0 (~675 MB @ 96k w/ idx)"),
+        (1, "Q8_0 (~1.2 GB @ 96k w/ idx)"),
+        (0, "F16 (~2.3 GB @ 96k w/ idx)"),
     ]
 
-    /// MoE expert cache presets in MiB (0 = default/disabled).
+    /// MoE expert cache presets in MiB (-1 = auto from free RAM, 0 = disabled).
     static let moeCacheChoices: [(mb: Int, label: String)] = [
-        (0, "Auto / Off"),
+        (-1, "Auto (from free RAM)"),
+        (0, "Off"),
         (512, "512 MB"),
         (1024, "1 GB"),
         (1536, "1.5 GB (8 GB iPad)"),
@@ -37,6 +45,9 @@ final class AppSettings: ObservableObject {
     @Published var lazyMode: Bool
     @Published var pleOnCpu: Bool
     @Published var moeCacheMB: Int
+    @Published var moeCacheCpuShare: Double
+    @Published var enableDFlash: Bool
+    @Published var draftMax: Int
     @Published var loadMtp: Bool
     @Published var keepAliveAudio: Bool
     @Published var maxTokens: Int
@@ -48,6 +59,12 @@ final class AppSettings: ObservableObject {
     @Published var systemPrompt: String
     @Published var hfToken: String
     @Published var serverURL: String
+
+    // Embedded local OpenAI-compatible HTTP server settings.
+    @Published var openAIServerPort: Int
+    @Published var openAIServerAllowLAN: Bool
+    @Published var openAIServerAPIKey: String
+    @Published var openAIServerKeepAlive: Bool
 
     /// Raw value of the chat tab's backend choice. Stored as a string so this
     /// file does not depend on a type declared inside a view.
@@ -80,17 +97,26 @@ final class AppSettings: ObservableObject {
     }
 
     /// One-tap profile tuned for Qwen4-35B-A3B on an 8 GB iPad Air M2:
-    /// Q4_0 KV (~256 MB @ 50k), lazy mmap PLE on CPU, 1.5 GB MoE cache, MTP off,
-    /// and 70% soft auto-compact threshold to keep Jetsam headroom.
+    /// 96k context with Q4_0 KV + indexer (~675 MB), PocketMoE 1.5 GB GPU cache
+    /// + 30% concurrent CPU miss share on 6 threads (2 spare cores for Metal),
+    /// DFlash speculative decoding (draft_max=3 for MoE fanout optimum),
+    /// lazy mmap PLE on CPU, MTP off, and 70% soft auto-compact threshold.
     func applyQwen4iPadSafePreset() {
-        contextSize = 49152
+        contextSize = 98304
         kvCacheType = 2
         autoCompactPct = 70
         lazyMode = true
         pleOnCpu = true
         moeCacheMB = 1536
+        moeCacheCpuShare = 0.30
+        enableDFlash = true
+        draftMax = 3
         loadMtp = false
+        threads = 6
         gpuOffload = true
+        if maxTokens < 8192 {
+            maxTokens = 8192
+        }
     }
 
     var trimmedSystemPrompt: String {
@@ -107,6 +133,9 @@ final class AppSettings: ObservableObject {
         static let lazyMode = "settings.lazyMode"
         static let pleOnCpu = "settings.pleOnCpu"
         static let moeCacheMB = "settings.moeCacheMB"
+        static let moeCacheCpuShare = "settings.moeCacheCpuShare"
+        static let enableDFlash = "settings.enableDFlash"
+        static let draftMax = "settings.draftMax"
         static let loadMtp = "settings.loadMtp"
         static let keepAliveAudio = "settings.keepAliveAudio"
         static let maxTokens = "settings.maxTokens"
@@ -118,6 +147,10 @@ final class AppSettings: ObservableObject {
         static let systemPrompt = "settings.systemPrompt"
         static let hfToken = "settings.hfToken"
         static let serverURL = "settings.serverURL"
+        static let openAIServerPort = "settings.openAIServerPort"
+        static let openAIServerAllowLAN = "settings.openAIServerAllowLAN"
+        static let openAIServerAPIKey = "settings.openAIServerAPIKey"
+        static let openAIServerKeepAlive = "settings.openAIServerKeepAlive"
         static let lastMode = "settings.lastMode"
         static let searchSort = "settings.searchSort"
     }
@@ -133,17 +166,24 @@ final class AppSettings: ObservableObject {
         lazyMode = defaults.object(forKey: Key.lazyMode) as? Bool ?? true
         pleOnCpu = defaults.object(forKey: Key.pleOnCpu) as? Bool ?? true
         moeCacheMB = defaults.object(forKey: Key.moeCacheMB) as? Int ?? 1536
+        moeCacheCpuShare = defaults.object(forKey: Key.moeCacheCpuShare) as? Double ?? 0.30
+        enableDFlash = defaults.object(forKey: Key.enableDFlash) as? Bool ?? true
+        draftMax = defaults.object(forKey: Key.draftMax) as? Int ?? 3
         loadMtp = defaults.object(forKey: Key.loadMtp) as? Bool ?? false
-        keepAliveAudio = defaults.object(forKey: Key.keepAliveAudio) as? Bool ?? false
-        maxTokens = defaults.object(forKey: Key.maxTokens) as? Int ?? 1024
+        keepAliveAudio = defaults.object(forKey: Key.keepAliveAudio) as? Bool ?? true
+        maxTokens = defaults.object(forKey: Key.maxTokens) as? Int ?? 4096
         temperature = defaults.object(forKey: Key.temperature) as? Double ?? 0.8
         topP = defaults.object(forKey: Key.topP) as? Double ?? 0.95
         topK = defaults.object(forKey: Key.topK) as? Int ?? 40
-        threads = defaults.object(forKey: Key.threads) as? Int ?? 4
+        threads = defaults.object(forKey: Key.threads) as? Int ?? 6
         gpuOffload = defaults.object(forKey: Key.gpuOffload) as? Bool ?? true
         systemPrompt = defaults.string(forKey: Key.systemPrompt) ?? ""
         hfToken = defaults.string(forKey: Key.hfToken) ?? ""
         serverURL = defaults.string(forKey: Key.serverURL) ?? "http://192.168.1.100:8080/"
+        openAIServerPort = defaults.object(forKey: Key.openAIServerPort) as? Int ?? 8080
+        openAIServerAllowLAN = defaults.object(forKey: Key.openAIServerAllowLAN) as? Bool ?? true
+        openAIServerAPIKey = defaults.string(forKey: Key.openAIServerAPIKey) ?? ""
+        openAIServerKeepAlive = defaults.object(forKey: Key.openAIServerKeepAlive) as? Bool ?? true
         lastMode = defaults.string(forKey: Key.lastMode) ?? "remote"
         searchSort = defaults.string(forKey: Key.searchSort) ?? HuggingFaceClient.Sort.relevance.rawValue
 
@@ -156,6 +196,9 @@ final class AppSettings: ObservableObject {
         persist($lazyMode, to: Key.lazyMode)
         persist($pleOnCpu, to: Key.pleOnCpu)
         persist($moeCacheMB, to: Key.moeCacheMB)
+        persist($moeCacheCpuShare, to: Key.moeCacheCpuShare)
+        persist($enableDFlash, to: Key.enableDFlash)
+        persist($draftMax, to: Key.draftMax)
         persist($loadMtp, to: Key.loadMtp)
         persist($keepAliveAudio, to: Key.keepAliveAudio)
         persist($maxTokens, to: Key.maxTokens)
@@ -167,6 +210,10 @@ final class AppSettings: ObservableObject {
         persist($systemPrompt, to: Key.systemPrompt)
         persist($hfToken, to: Key.hfToken)
         persist($serverURL, to: Key.serverURL)
+        persist($openAIServerPort, to: Key.openAIServerPort)
+        persist($openAIServerAllowLAN, to: Key.openAIServerAllowLAN)
+        persist($openAIServerAPIKey, to: Key.openAIServerAPIKey)
+        persist($openAIServerKeepAlive, to: Key.openAIServerKeepAlive)
         persist($lastMode, to: Key.lastMode)
         persist($searchSort, to: Key.searchSort)
     }

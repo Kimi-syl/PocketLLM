@@ -34,6 +34,21 @@ void LlamaBackendFree(void);
                                   lazyMode:(BOOL)lazyMode
                                   pleOnCpu:(BOOL)pleOnCpu
                                 moeCacheMB:(int32_t)moeCacheMB
+                          moeCacheCpuShare:(float)moeCacheCpuShare
+                                   loadMtp:(BOOL)loadMtp
+                                dflashPath:(nullable NSString *)dflashPath
+                                  draftMax:(int32_t)draftMax
+                    error:(NSError * _Nullable * _Nullable)error;
+
+- (nullable instancetype)initWithModelPath:(NSString *)path
+                               contextSize:(int32_t)contextSize
+                                 batchSize:(int32_t)batchSize
+                                   threads:(int)threads
+                                nGpuLayers:(int32_t)nGpuLayers
+                               kvCacheType:(int32_t)kvCacheType
+                                  lazyMode:(BOOL)lazyMode
+                                  pleOnCpu:(BOOL)pleOnCpu
+                                moeCacheMB:(int32_t)moeCacheMB
                                    loadMtp:(BOOL)loadMtp
                     error:(NSError * _Nullable * _Nullable)error;
 
@@ -70,6 +85,18 @@ void LlamaBackendFree(void);
 @property (nonatomic, readonly) BOOL isQwen4;
 /// Active MoE expert device cache size in MiB (0 = disabled).
 @property (nonatomic, readonly) int32_t activeMoeCacheMB;
+/// Active CPU share for concurrent MoE miss execution alongside Metal GPU (0..0.5).
+@property (nonatomic, readonly) float activeMoeCpuShare;
+/// Effective CPU thread count after reserving spare cores for concurrent Metal+CPU MoE overlap.
+@property (nonatomic, readonly) int32_t activeThreads;
+/// YES when a companion DFlash / DFlash2 speculative draft model is loaded and active.
+@property (nonatomic, readonly) BOOL usingDFlash;
+/// Speculative draft tokens accepted during the last generation.
+@property (nonatomic, readonly) int32_t lastDraftAccepted;
+/// Speculative draft tokens proposed during the last generation.
+@property (nonatomic, readonly) int32_t lastDraftTotal;
+/// Average tokens produced per target forward pass on the last generation (1.0 without DFlash).
+@property (nonatomic, readonly) float lastAcceptLength;
 /// YES when lazy on-demand mmap row reads (`LLAMA_LAZY_MODE_ON`) are enabled.
 @property (nonatomic, readonly) BOOL activeLazyMode;
 /// YES when the last generate call rejected an overflowing prompt instead of truncating.

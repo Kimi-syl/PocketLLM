@@ -15,6 +15,7 @@ struct ModelDetailsView: View {
 
     @State private var caps: ModelCapabilities?
     @State private var projection: URL?
+    @State private var dflashDraft: URL?
     @State private var pickingProjection = false
     @Environment(\.dismiss) private var dismiss
 
@@ -47,6 +48,22 @@ struct ModelDetailsView: View {
                     if let a = caps?.architectures, !a.isEmpty {
                         Text(a.joined(separator: ", ")).font(.caption2).foregroundStyle(.secondary)
                     }
+                }
+
+                Section {
+                    if let dflashDraft {
+                        LabeledContent("已偵測") {
+                            Text(dflashDraft.lastPathComponent)
+                                .lineLimit(1).truncationMode(.middle)
+                        }
+                        Text("同目錄或 MTP/ 下的 DFlash 草稿檔會在載入模型時自動釘在 Metal GPU 上做投機解碼。")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    } else {
+                        Text("此模型旁沒有 dflash*.gguf 草稿檔。")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
+                } header: {
+                    Text("投機草稿（DFlash）")
                 }
 
                 Section {
@@ -92,15 +109,19 @@ struct ModelDetailsView: View {
                     } else {
                         let header = GGUFHeader.read(modelURL)
                         let hasMmproj = ModelInspector.companionProjection(for: modelURL) != nil
+                        let dflash = LocalEngine.companionDFlash(for: modelURL)
                         var parts: [String] = []
                         if let arch = header?.architecture {
                             parts.append("arch: \(arch)")
                         }
                         if header?.isQwen4 == true {
-                            parts.append("Qwen4 MoE + PLE (use lazy mmap)")
+                            parts.append("Qwen4 MoE + PLE (PocketMoE)")
                         }
                         if let shard = GGUFHeader.parseSplitShard(name: modelURL.lastPathComponent) {
                             parts.append("分片 \(shard.index)/\(shard.total)")
+                        }
+                        if let dflash {
+                            parts.append("DFlash: \(dflash.lastPathComponent)")
                         }
                         parts.append(hasMmproj ? "同目錄下的 mmproj 檔" : "無 mmproj")
                         caps = ModelCapabilities(
@@ -110,6 +131,7 @@ struct ModelDetailsView: View {
                             evidence: parts.joined(separator: " · ")
                         )
                         projection = ModelInspector.companionProjection(for: modelURL)
+                        dflashDraft = dflash
                     }
                 }
             }

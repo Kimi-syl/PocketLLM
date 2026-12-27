@@ -1,24 +1,34 @@
+import AVFoundation
 import SwiftUI
+import UIKit
 
-/// Inference, prompt and account settings.
+/// Inference, prompt, speech (TTS), local OpenAI API server, and account settings.
 ///
-/// Three of these — context size, thread count and Metal offload — are read when
-/// a model is *loaded*, not while it runs, because llama.cpp fixes the KV cache
-/// and the device layer split at load time. Saying so in the UI is cheaper than
-/// a user wondering why a change did nothing.
+/// Experimental PocketMoE / Qwen4 / background agent tuning lives in the unified
+/// Agent tab so Settings stays clean and focused.
 struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var speech: PhononTTSEngine
+    @EnvironmentObject var localServer: LocalOpenAIServer
+    @State private var customTTSURL = ""
+    @State private var copiedEndpoint = false
+
+    private var maxTokensBinding: Binding<Double> {
+        Binding(
+            get: { Double(min(AppSettings.maxTokensMax, max(AppSettings.maxTokensMin, settings.maxTokens))) },
+            set: { settings.maxTokens = Int($0.rounded()) }
+        )
+    }
 
     var body: some View {
         NavigationStack {
             Form {
                 inferenceSection
-                qwen4Section
-                promptSection
-                accountSection
+                localOpenAIServerSection
                 speechSection
-                serverSection
+                promptSection
+                remoteServerSection
+                accountSection
             }
             .navigationTitle("Settings")
         }
@@ -36,8 +46,29 @@ struct SettingsView: View {
                     Text(choice.label).tag(choice.id)
                 }
             }
-            Stepper("Max tokens: \(settings.maxTokens)",
-                    value: $settings.maxTokens, in: 128...8192, step: 128)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                    Text("Max tokens")
+                    Spacer()
+                    Text("\(settings.maxTokens)")
+                        .font(.callout.monospacedDigit().weight(.semibold))
+                }
+                Slider(
+                    value: maxTokensBinding,
+                    in: Double(AppSettings.maxTokensMin)...Double(AppSettings.maxTokensMax),
+                    step: Double(AppSettings.maxTokensStep)
+                )
+                HStack(spacing: 8) {
+                    ForEach(AppSettings.maxTokensPresets, id: \.self) { preset in
+                        Button("\(preset / 1024)k") {
+                            settings.maxTokens = preset
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                        .tint(settings.maxTokens == preset ? .accentColor : .secondary)
+                    }
+                }
+            }
             VStack(alignment: .leading) {
                 Text("Temperature: \(settings.temperature, specifier: "%.2f")")
                 Slider(value: $settings.temperature, in: 0...2, step: 0.05)
@@ -50,7 +81,7 @@ struct SettingsView: View {
             Stepper("Threads: \(settings.threads)", value: $settings.threads, in: 1...8)
             Toggle("Metal GPU offload", isOn: $settings.gpuOffload)
 
-            Text("Context length, threads and Metal offload apply when the model is loaded — reload from the Model menu to pick them up. Top-k is llama.cpp only; MLX samples without it.")
+            Text("Context length, threads and Metal offload apply when the model is loaded. Experimental PocketMoE, DFlash2 and background agent controls live in the Agent tab.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         } header: {
@@ -58,27 +89,194 @@ struct SettingsView: View {
         }
     }
 
-    private var qwen4Section: some View {
+    private var localOpenAIServerSection: some View {
         Section {
-            Button("Apply Qwen4 8GB iPad Preset") {
-                settings.applyQwen4iPadSafePreset()
-            }
-            .font(.callout.weight(.semibold))
-            Picker("MoE expert cache", selection: $settings.moeCacheMB) {
-                ForEach(AppSettings.moeCacheChoices, id: \.mb) { choice in
-                    Text(choice.label).tag(choice.mb)
+            Toggle(
+                "Enable Local OpenAI Endpoint",
+                isOn: Binding(
+                    get: { localServer.isRunning },
+                    set: { on in
+                        if on { localServer.start() } else { localServer.stop() }
+                    }
+                )
+            )
+
+            Stepper("Port: \(settings.openAIServerPort)", value: $settings.openAIServerPort, in: 1024...65535)
+                .disabled(localServer.isRunning)
+            Toggle("Allow LAN access (0.0.0.0)", isOn: $settings.openAIServerAllowLAN)
+                .disabled(localServer.isRunning)
+            Toggle("Keep alive in background", isOn: $settings.openAIServerKeepAlive)
+
+            SecureField("Optional Bearer API key", text: $settings.openAIServerAPIKey)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+
+            if localServer.isRunning {
+                HStack {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(localServer.baseURLString)
+                            .font(.caption.monospaced())
+                            .textSelection(.enabled)
+                        Text("Active: \(localServer.activeRequests) · Total: \(localServer.totalRequests)")
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button(copiedEndpoint ? "Copied" : "Copy") {
+                        UIPasteboard.general.string = localServer.baseURLString
+                        copiedEndpoint = true
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+                            copiedEndpoint = false
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
                 }
             }
-            Toggle("Lazy mmap (PLE on demand)", isOn: $settings.lazyMode)
-            Toggle("Pin PLE table to CPU", isOn: $settings.pleOnCpu)
-            Toggle("Load MTP head (+2B RAM)", isOn: $settings.loadMtp)
-            Stepper("Auto-compact: \(settings.autoCompactPct)%",
-                    value: $settings.autoCompactPct, in: 40...95, step: 5)
-            Toggle("Silent audio keep-alive (opt-in)", isOn: $settings.keepAliveAudio)
+
+            if let err = localServer.lastError {
+                Text(err).font(.caption).foregroundStyle(.red)
+            }
         } header: {
-            Text("Qwen4 & Background")
+            Text("Local OpenAI API Server")
         } footer: {
-            Text("Lazy mmap + PLE on CPU keeps Qwen4's 11.5–20+ GB n-gram table on flash. Live Activities show status only — they do not prevent iPadOS suspension or Jetsam; silent audio keep-alive is opt-in and subject to thermal/RAM limits.")
+            Text("Exposes GET /v1/models, POST /v1/chat/completions (streaming SSE + non-streaming), and POST /v1/audio/speech (Phonon WAV) to local apps or devices on your Wi-Fi network.")
+                .font(.footnote)
+        }
+    }
+
+    private var speechSection: some View {
+        Section {
+            Picker(
+                "Speech Engine",
+                selection: Binding(
+                    get: { speech.selectedModelId },
+                    set: { newId in
+                        Task { await speech.activate(modelId: newId) }
+                    }
+                )
+            ) {
+                ForEach(PhononTTSEngine.catalog) { option in
+                    let badge = option.isSystem ? "" : (speech.isInstalled(option) ? " ✓" : " ⬇")
+                    Text("\(option.title)\(badge)").tag(option.id)
+                }
+            }
+
+            Text(speech.selectedOption.subtitle)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            if speech.selectedOption.isSystem {
+                Picker("System Voice", selection: $speech.selectedSystemVoiceId) {
+                    ForEach(speech.systemVoices, id: \.identifier) { v in
+                        let tier = v.quality == .premium ? " ★" : (v.quality == .enhanced ? " +" : "")
+                        Text("\(v.name) (\(v.language))\(tier)").tag(v.identifier)
+                    }
+                }
+                VStack(alignment: .leading) {
+                    Text("Rate: \(speech.systemRate, specifier: "%.2f")")
+                        .font(.caption)
+                    Slider(value: $speech.systemRate, in: 0.35...0.65, step: 0.01)
+                }
+                VStack(alignment: .leading) {
+                    Text("Pitch: \(speech.systemPitch, specifier: "%.2f")")
+                        .font(.caption)
+                    Slider(value: $speech.systemPitch, in: 0.75...1.25, step: 0.05)
+                }
+            } else {
+                switch speech.state {
+                case .systemFallback:
+                    LabeledContent("Status", value: "System fallback (needs iOS 18+)")
+                case .notInstalled:
+                    LabeledContent("Status", value: "Not downloaded")
+                    if speech.selectedOption.downloadBaseURL != nil {
+                        Button {
+                            Task { await speech.downloadSelectedModel() }
+                        } label: {
+                            Label("Download \(speech.selectedOption.title)", systemImage: "arrow.down.circle")
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                case .downloading(let fraction):
+                    LabeledContent("Downloading", value: String(format: "%.0f%%", fraction * 100))
+                    ProgressView(value: fraction)
+                case .loading:
+                    HStack {
+                        Text("Loading / compiling Core ML…")
+                        Spacer()
+                        ProgressView()
+                    }
+                case .ready:
+                    LabeledContent("Status", value: speech.useNeuralEngine ? "Ready · Neural Engine" : "Ready · CPU FP32")
+                    if !speech.voices.isEmpty {
+                        Picker("Voice", selection: Binding(
+                            get: { speech.selectedVoice ?? speech.voices[0] },
+                            set: { speech.setVoice($0) }
+                        )) {
+                            ForEach(speech.voices, id: \.self) { Text($0).tag($0) }
+                        }
+                    }
+                    Picker("Normalization", selection: $speech.selectedLanguageCode) {
+                        ForEach(PhononTTSEngine.languageChoices, id: \.code) { item in
+                            Text(item.label).tag(item.code)
+                        }
+                    }
+                    Toggle("Use Apple Neural Engine (ANE)", isOn: Binding(
+                        get: { speech.useNeuralEngine },
+                        set: { val in
+                            speech.useNeuralEngine = val
+                            Task { await speech.reloadCurrentBackend() }
+                        }
+                    ))
+                    if let ms = speech.lastFirstChunkMilliseconds {
+                        LabeledContent("First audio", value: String(format: "%.0f ms", ms))
+                    }
+                    if let realtime = speech.lastRealtimeFactor {
+                        LabeledContent("Speed", value: String(format: "%.1f× real time", realtime))
+                    }
+                    if !speech.selectedOption.isPrebundled {
+                        Button("Delete downloaded bundle", role: .destructive) {
+                            speech.deleteDownloadedModel(speech.selectedOption)
+                        }
+                        .font(.footnote)
+                    }
+                case .failed(let message):
+                    LabeledContent("Status", value: "Failed")
+                    Text(message).font(.caption).foregroundStyle(.red)
+                    if speech.selectedOption.downloadBaseURL != nil {
+                        Button("Retry Download") {
+                            Task { await speech.downloadSelectedModel() }
+                        }
+                    }
+                }
+
+                DisclosureGroup("Download custom Phonon Core ML URL") {
+                    TextField("https://huggingface.co/.../resolve/main/", text: $customTTSURL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .keyboardType(.URL)
+                        .font(.caption)
+                    Button("Fetch bundle.json") {
+                        if let url = URL(string: customTTSURL.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                            Task { await speech.downloadModels(from: url, modelId: "custom-phonon") }
+                        }
+                    }
+                    .disabled(URL(string: customTTSURL.trimmingCharacters(in: .whitespacesAndNewlines)) == nil)
+                }
+                .font(.footnote)
+            }
+
+            HStack {
+                Button("Speak a sample") {
+                    speech.speak("PocketLLM is running entirely on this device with on-device speech synthesis.")
+                }
+                Spacer()
+                Button("Stop") { speech.stop() }
+            }
+        } header: {
+            Text("Speech (TTS)")
+        } footer: {
+            Text("Phonon 31M (English, Apache-2.0) is prebundled on the Neural Engine. Additional Phonon 40M multilingual/language Core ML bundles download directly from Hugging Face, or switch to Apple System Voice for all iOS languages.")
                 .font(.footnote)
         }
     }
@@ -88,11 +286,25 @@ struct SettingsView: View {
             TextField("You are a helpful assistant…", text: $settings.systemPrompt, axis: .vertical)
                 .lineLimit(3...8)
                 .autocorrectionDisabled()
-            Text("Prepended to every reply, on all three backends. Not shown in the conversation.")
+            Text("Prepended to every reply, on all local and remote backends. Not shown in the conversation.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         } header: {
             Text("System prompt")
+        }
+    }
+
+    private var remoteServerSection: some View {
+        Section {
+            TextField("http://192.168.1.100:8080/", text: $settings.serverURL)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .keyboardType(.URL)
+            Text("Remote OpenAI-compatible client target (e.g. desktop CLI `pocketllm serve` or another device on your LAN).")
+                .font(.footnote)
+                .foregroundStyle(.secondary)
+        } header: {
+            Text("Remote server client")
         }
     }
 
@@ -105,84 +317,7 @@ struct SettingsView: View {
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         } header: {
-            Text("Access token")
-        }
-    }
-
-
-    /// Speech is on-device now: Phonon runs on the Neural Engine and streams the
-    /// first 80 ms chunk before the sentence finishes. Everything here exists to
-    /// answer the two questions this raises — "is it running on the device" and
-    /// "how fast is it on this phone" — because a published benchmark is not a
-    /// measurement of the hardware in hand.
-    private var speechSection: some View {
-        Section {
-            switch speech.state {
-            case .systemFallback:
-                LabeledContent("Engine", value: "System voice")
-                Text("Phonon needs iOS 18. This device runs the system voice instead.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            case .notInstalled:
-                LabeledContent("Engine", value: "Phonon 31M")
-                Text("The model folder is not installed. Add a folder named Models to the app, or download it on first run.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            case .downloading(let fraction):
-                LabeledContent("Downloading", value: String(format: "%.0f%%", fraction * 100))
-                ProgressView(value: fraction)
-            case .loading:
-                LabeledContent("Engine", value: "Loading…")
-                Text("The first launch compiles the Core ML models for this device, which takes about ten seconds.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            case .ready:
-                LabeledContent("Engine", value: "Phonon 31M · Neural Engine")
-                if speech.voices.isEmpty == false {
-                    Picker("Voice", selection: Binding(
-                        get: { speech.selectedVoice ?? speech.voices[0] },
-                        set: { speech.setVoice($0) }
-                    )) {
-                        ForEach(speech.voices, id: \.self) { Text($0).tag($0) }
-                    }
-                }
-                if let ms = speech.lastFirstChunkMilliseconds {
-                    LabeledContent("First audio", value: String(format: "%.0f ms", ms))
-                }
-                if let realtime = speech.lastRealtimeFactor {
-                    LabeledContent("Speed", value: String(format: "%.1f× real time", realtime))
-                }
-            case .failed(let message):
-                LabeledContent("Engine", value: "Failed")
-                Text(message).font(.caption).foregroundStyle(.red)
-            }
-
-            HStack {
-                Button("Speak a sample") {
-                    speech.speak("PocketLLM is running entirely on this device.")
-                }
-                Spacer()
-                Button("Stop") { speech.stop() }
-                    .disabled(speech.state != .ready)
-            }
-        } header: {
-            Text("Speech")
-        } footer: {
-            Text("Speech never leaves the phone: the model runs on the Neural Engine and streams audio as it generates.")
-        }
-    }
-
-    private var serverSection: some View {
-        Section {
-            TextField("http://192.168.1.100:8080/", text: $settings.serverURL)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
-                .keyboardType(.URL)
-            Text("An OpenAI-compatible endpoint, e.g. the PocketLLM desktop CLI's `serve` or the Android app on the same network.")
-                .font(.footnote)
-                .foregroundStyle(.secondary)
-        } header: {
-            Text("Remote server")
+            Text("Hugging Face access token")
         }
     }
 }

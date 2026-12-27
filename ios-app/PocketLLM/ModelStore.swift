@@ -122,6 +122,66 @@ final class ModelStore: ObservableObject {
         ".safetensors", ".json", ".model", ".txt", ".jinja",
     ]
 
+    /// Curated 1-click optimised Qwen4-35B-A3B bundle tuned for 8 GB iPad Air M2
+    /// (UD-IQ1_M 2-shard GGUF + DFlash2 speculative draft model).
+    enum Qwen4Optimised {
+        static let repoId = "unsloth/Qwen4-35B-A3B-GGUF"
+        static let shard1 = "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf"
+        static let shard2 = "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf"
+        static let dflashQ8 = "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf"
+        static let dflashQ4 = "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"
+    }
+
+    /// URL of the installed optimised Qwen4 shard 1 if both shards are present on disk.
+    var optimisedQwen4URL: URL? {
+        let folder = root.appendingPathComponent(Self.repoFolderName(Qwen4Optimised.repoId), isDirectory: true)
+        let s1 = folder.appendingPathComponent(Qwen4Optimised.shard1)
+        let s2 = folder.appendingPathComponent(Qwen4Optimised.shard2)
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: s1.path), fm.fileExists(atPath: s2.path) else { return nil }
+        return s1
+    }
+
+    var isOptimisedQwen4DFlashInstalled: Bool {
+        let folder = root.appendingPathComponent(Self.repoFolderName(Qwen4Optimised.repoId), isDirectory: true)
+        let fm = FileManager.default
+        return fm.fileExists(atPath: folder.appendingPathComponent(Qwen4Optimised.dflashQ8).path)
+            || fm.fileExists(atPath: folder.appendingPathComponent(Qwen4Optimised.dflashQ4).path)
+    }
+
+    var optimisedQwen4Downloads: [ActiveDownload] {
+        let prefix = "\(Qwen4Optimised.repoId)::"
+        return downloads.filter { $0.id.hasPrefix(prefix) }
+    }
+
+    /// One-click download for the iPad-optimised Qwen4-35B-A3B UD-IQ1_M shards
+    /// plus companion DFlash2 drafter, skipping any file already on disk and
+    /// applying the M2 96k safe preset automatically.
+    func downloadOptimisedQwen4(includeDFlash: Bool = true, useLightDraft: Bool = false) {
+        let folder = root.appendingPathComponent(Self.repoFolderName(Qwen4Optimised.repoId), isDirectory: true)
+        let fm = FileManager.default
+        var desired = [Qwen4Optimised.shard1, Qwen4Optimised.shard2]
+        if includeDFlash {
+            desired.append(useLightDraft ? Qwen4Optimised.dflashQ4 : Qwen4Optimised.dflashQ8)
+        }
+        let missing = desired.filter { rel in
+            let path = folder.appendingPathComponent(rel).path
+            guard fm.fileExists(atPath: path),
+                  let attrs = try? fm.attributesOfItem(atPath: path),
+                  let size = attrs[.size] as? Int64, size > 1024
+            else { return true }
+            return false
+        }
+        AppSettings.shared.applyQwen4iPadSafePreset()
+        if missing.isEmpty {
+            notice = "Optimised Qwen4-35B-A3B + DFlash2 is already installed."
+            refresh()
+            return
+        }
+        download(repoId: Qwen4Optimised.repoId, paths: missing, kind: .gguf)
+        notice = "Queued \(missing.count) file(s) for Qwen4-35B-A3B (UD-IQ1_M + DFlash2) · M2 96k preset applied"
+    }
+
     private static let appliedBundleKey = "models.appliedBundle"
     private static let imageReposKey = "models.imageRepos"
 
@@ -452,7 +512,8 @@ final class ModelStore: ObservableObject {
                 let parent = url.deletingLastPathComponent().standardizedFileURL.path
                 guard !bundleFolders.contains(parent) else { continue }
                 let lower = url.lastPathComponent.lowercased()
-                if lower.contains("mmproj") || lower.contains("projector") { continue }
+                if lower.contains("mmproj") || lower.contains("projector")
+                    || lower.contains("dflash") || lower.contains("dspark") { continue }
                 ggufEntries.append((url, Int64(values?.fileSize ?? 0)))
             }
         }
