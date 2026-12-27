@@ -415,6 +415,9 @@ jobs:
           # copy it in here, before the bundle is zipped.
           mkdir -p PocketLLM.app/Frameworks
           cp "$GITHUB_WORKSPACE/ios-app/sd-libs-device/libsdcpp_ios.dylib" PocketLLM.app/Frameworks/
+          if [ -d "$GITHUB_WORKSPACE/ios-app/Frameworks/KRuntime_6_18_4K.framework" ]; then
+            cp -R "$GITHUB_WORKSPACE/ios-app/Frameworks/KRuntime_6_18_4K.framework" PocketLLM.app/Frameworks/
+          fi
           rm -rf Payload
           mkdir Payload && cp -R PocketLLM.app Payload/
           zip -qry PocketLLM-unsigned.ipa Payload

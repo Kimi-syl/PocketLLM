@@ -67,6 +67,9 @@ final class AppSettings: ObservableObject {
     @Published var openAIServerAPIKey: String
     @Published var openAIServerKeepAlive: Bool
 
+    /// Names of agent tools disabled by the user (empty = all 22 tools active).
+    @Published var disabledAgentTools: Set<String>
+
     /// Raw value of the chat tab's backend choice. Stored as a string so this
     /// file does not depend on a type declared inside a view.
     @Published var lastMode: String
@@ -159,6 +162,7 @@ final class AppSettings: ObservableObject {
         static let openAIServerAllowLAN = "settings.openAIServerAllowLAN"
         static let openAIServerAPIKey = "settings.openAIServerAPIKey"
         static let openAIServerKeepAlive = "settings.openAIServerKeepAlive"
+        static let disabledAgentTools = "settings.disabledAgentTools"
         static let lastMode = "settings.lastMode"
         static let searchSort = "settings.searchSort"
     }
@@ -193,6 +197,7 @@ final class AppSettings: ObservableObject {
         openAIServerAllowLAN = defaults.object(forKey: Key.openAIServerAllowLAN) as? Bool ?? true
         openAIServerAPIKey = defaults.string(forKey: Key.openAIServerAPIKey) ?? ""
         openAIServerKeepAlive = defaults.object(forKey: Key.openAIServerKeepAlive) as? Bool ?? true
+        disabledAgentTools = Set(defaults.stringArray(forKey: Key.disabledAgentTools) ?? [])
         lastMode = defaults.string(forKey: Key.lastMode) ?? "remote"
         searchSort = defaults.string(forKey: Key.searchSort) ?? HuggingFaceClient.Sort.relevance.rawValue
 
@@ -224,6 +229,11 @@ final class AppSettings: ObservableObject {
         persist($openAIServerAllowLAN, to: Key.openAIServerAllowLAN)
         persist($openAIServerAPIKey, to: Key.openAIServerAPIKey)
         persist($openAIServerKeepAlive, to: Key.openAIServerKeepAlive)
+        $disabledAgentTools
+            .sink { [defaults] set in
+                defaults.set(Array(set).sorted(), forKey: Key.disabledAgentTools)
+            }
+            .store(in: &cancellables)
         persist($lastMode, to: Key.lastMode)
         persist($searchSort, to: Key.searchSort)
     }

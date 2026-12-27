@@ -28,8 +28,12 @@ pub(crate) enum Builtin {
     ReadFile,
     WriteFile,
     EditFile,
+    DeleteFile,
+    MoveFile,
+    MakeDir,
     ListDir,
     SearchFiles,
+    GlobFiles,
     RunShell,
     HistorySearch,
     HistoryRead,
@@ -149,6 +153,66 @@ pub(crate) fn builtin_defs(config: &Config) -> Vec<ToolDef> {
             }),
             Builtin::EditFile,
             true,
+        ),
+        def(
+            "delete_file",
+            "Delete a file or directory inside the workspace. Refuses to delete the workspace root or anything inside the harness data directory. Set recursive=true to delete a non-empty directory.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "File or directory path relative to the workspace root (or absolute inside it)."},
+                    "recursive": {"type": "boolean", "default": false, "description": "When true, recursively delete a directory and all its contents (default false)."}
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            Builtin::DeleteFile,
+            true,
+        ),
+        def(
+            "move_file",
+            "Move or rename a file or directory inside the workspace. Missing parent directories for destination are created automatically. Fails if source does not exist, or if either path escapes the workspace or touches the harness data directory.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "source": {"type": "string", "description": "Existing file or directory path inside the workspace."},
+                    "destination": {"type": "string", "description": "New path inside the workspace."}
+                },
+                "required": ["source", "destination"],
+                "additionalProperties": false
+            }),
+            Builtin::MoveFile,
+            true,
+        ),
+        def(
+            "make_dir",
+            "Create a directory (and any missing parent directories) inside the workspace. Succeeds cleanly if the directory already exists.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string", "description": "Directory path relative to the workspace root (or absolute inside it)."}
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }),
+            Builtin::MakeDir,
+            true,
+        ),
+        def(
+            "glob_files",
+            "Find files and directories inside the workspace matching a glob pattern such as '**/*.swift', 'src/*.rs', or '*.json'. Skips .git, target, node_modules and the harness data directory. Returns deterministic sorted workspace-relative paths capped at max_results.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "pattern": {"type": "string", "description": "Glob pattern supporting '*', '**', and '?' against forward-slash relative paths."},
+                    "path": {"type": "string", "default": ".", "description": "Subdirectory relative to workspace root to search inside (default '.')."},
+                    "max_results": {"type": "integer", "minimum": 1, "maximum": 500, "default": 200, "description": "Maximum matching paths to return (default 200, capped at 500)."}
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }),
+            Builtin::GlobFiles,
+            false,
         ),
         def(
             "list_dir",
@@ -345,8 +409,12 @@ pub(crate) fn execute_builtin(
         Builtin::ReadFile => read_file(config, paths, args),
         Builtin::WriteFile => write_file(paths, args),
         Builtin::EditFile => edit_file(paths, args),
+        Builtin::DeleteFile => delete_file(paths, args),
+        Builtin::MoveFile => move_file(paths, args),
+        Builtin::MakeDir => make_dir(paths, args),
         Builtin::ListDir => list_dir(paths, args),
         Builtin::SearchFiles => search_files(config, paths, args),
+        Builtin::GlobFiles => glob_files(paths, args),
         Builtin::RunShell => run_shell(config, paths, args),
         Builtin::HistorySearch => history_search(config, store, args, session_id),
         Builtin::HistoryRead => history_read(config, store, args, session_id),
@@ -685,6 +753,297 @@ fn edit_file(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError> 
     } else {
         format!("{status}\n{diff}")
     };
+    Ok(ToolOutcome::success(out))
+}
+
+// ------------------------------------------------ delete_file / move_file / make_dir / glob_files
+
+fn delete_file(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError> {
+    let tool = "delete_file";
+    check_allowed(tool, args, &["path", "recursive"])?;
+    let path_arg = required_str(tool, args, "path")?;
+    let recursive = optional_bool(tool, args, "recursive")?.unwrap_or(false);
+
+    let canon = paths.resolve_write(&path_arg)?;
+    if canon == paths.workspace() {
+        return Err(ToolError::Other(format!(
+            "{tool}: refusing to delete the workspace root"
+        )));
+    }
+    let display = paths.relative_display(&canon);
+    let meta = fs::symlink_metadata(&canon).map_err(|e| {
+        if e.kind() == io::ErrorKind::NotFound {
+            ToolError::Other(format!("{tool}: path not found: {display}"))
+        } else {
+            ToolError::Other(format!("{tool}: cannot access {display}: {e}"))
+        }
+    })?;
+    if meta.is_dir() {
+        if recursive {
+            fs::remove_dir_all(&canon)
+                .map_err(|e| ToolError::Other(format!("{tool}: cannot remove {display}: {e}")))?;
+            Ok(ToolOutcome::success(format!("deleted directory {display} (recursive)")))
+        } else {
+            fs::remove_dir(&canon).map_err(|e| {
+                ToolError::Other(format!(
+                    "{tool}: cannot remove directory {display} ({e}); pass recursive=true for non-empty directories"
+                ))
+            })?;
+            Ok(ToolOutcome::success(format!("deleted empty directory {display}")))
+        }
+    } else {
+        fs::remove_file(&canon)
+            .map_err(|e| ToolError::Other(format!("{tool}: cannot remove {display}: {e}")))?;
+        Ok(ToolOutcome::success(format!("deleted file {display}")))
+    }
+}
+
+fn move_file(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError> {
+    let tool = "move_file";
+    check_allowed(tool, args, &["source", "destination"])?;
+    let src_arg = required_str(tool, args, "source")?;
+    let dst_arg = required_str(tool, args, "destination")?;
+
+    let src = paths.resolve_write(&src_arg)?;
+    let dst = paths.resolve_write(&dst_arg)?;
+    if src == paths.workspace() || dst == paths.workspace() {
+        return Err(ToolError::Other(format!(
+            "{tool}: refusing to move the workspace root"
+        )));
+    }
+    let src_display = paths.relative_display(&src);
+    let dst_display = paths.relative_display(&dst);
+    if !src.exists() {
+        return Err(ToolError::Other(format!(
+            "{tool}: source not found: {src_display}"
+        )));
+    }
+    if src == dst {
+        return Ok(ToolOutcome::success(format!("unchanged: {src_display}")));
+    }
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| {
+                ToolError::Other(format!(
+                    "{tool}: cannot create parent directories for {dst_display}: {e}"
+                ))
+            })?;
+        }
+    }
+    fs::rename(&src, &dst).map_err(|e| {
+        ToolError::Other(format!(
+            "{tool}: cannot move {src_display} -> {dst_display}: {e}"
+        ))
+    })?;
+    Ok(ToolOutcome::success(format!(
+        "moved {src_display} -> {dst_display}"
+    )))
+}
+
+fn make_dir(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError> {
+    let tool = "make_dir";
+    check_allowed(tool, args, &["path"])?;
+    let path_arg = required_str(tool, args, "path")?;
+    let canon = paths.resolve_write(&path_arg)?;
+    let display = paths.relative_display(&canon);
+    if let Ok(meta) = fs::metadata(&canon) {
+        if meta.is_dir() {
+            return Ok(ToolOutcome::success(format!("directory exists: {display}")));
+        }
+        return Err(ToolError::Other(format!(
+            "{tool}: {display} already exists and is not a directory"
+        )));
+    }
+    fs::create_dir_all(&canon)
+        .map_err(|e| ToolError::Other(format!("{tool}: cannot create {display}: {e}")))?;
+    Ok(ToolOutcome::success(format!("created directory {display}")))
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let pat_segs: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let txt_segs: Vec<&str> = text.split('/').filter(|s| !s.is_empty()).collect();
+    glob_match_segs(&pat_segs, &txt_segs)
+}
+
+fn glob_match_segs(pat: &[&str], txt: &[&str]) -> bool {
+    if pat.is_empty() {
+        return txt.is_empty();
+    }
+    if pat[0] == "**" {
+        if glob_match_segs(&pat[1..], txt) {
+            return true;
+        }
+        if !txt.is_empty() {
+            return glob_match_segs(pat, &txt[1..]);
+        }
+        return false;
+    }
+    if txt.is_empty() {
+        return false;
+    }
+    if wildcard_match(pat[0], txt[0]) {
+        glob_match_segs(&pat[1..], &txt[1..])
+    } else {
+        false
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None, 0usize);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn glob_files(paths: &PathPolicy, args: &Args) -> Result<ToolOutcome, ToolError> {
+    let tool = "glob_files";
+    check_allowed(tool, args, &["pattern", "path", "max_results"])?;
+    let raw_pattern = required_str(tool, args, "pattern")?;
+    let pattern = raw_pattern.trim().replace('\\', "/");
+    if pattern.is_empty() {
+        return Err(ToolError::InvalidArgs(format!(
+            "{tool}: `pattern` must not be empty"
+        )));
+    }
+    let path_arg = optional_str(tool, args, "path")?.unwrap_or_else(|| ".".to_string());
+    let max_results = match optional_u64(tool, args, "max_results", 1)? {
+        Some(n) => as_usize(tool, "max_results", n.min(500))?,
+        None => 200,
+    };
+
+    let root = paths.resolve_read(&path_arg)?;
+    let display = paths.relative_display(&root);
+    let root_meta = fs::metadata(&root)
+        .map_err(|e| ToolError::Other(format!("{tool}: cannot access {display}: {e}")))?;
+    if !root_meta.is_dir() {
+        return Err(ToolError::Other(format!(
+            "{tool}: {display} is not a directory"
+        )));
+    }
+    if paths.in_data_dir(&root) {
+        return Err(ToolError::Other(format!(
+            "{tool}: {display} is inside the harness data directory"
+        )));
+    }
+
+    let match_basename = !pattern.contains('/');
+    let mut visited = HashSet::new();
+    let mut matches: Vec<String> = Vec::new();
+    let mut truncated = false;
+    visited.insert(root.clone());
+
+    fn walk_glob(
+        dir: &Path,
+        root: &Path,
+        paths: &PathPolicy,
+        pattern: &str,
+        match_basename: bool,
+        max_results: usize,
+        visited: &mut HashSet<PathBuf>,
+        matches: &mut Vec<String>,
+        truncated: &mut bool,
+    ) {
+        if *truncated {
+            return;
+        }
+        let Ok(children) = read_sorted_children(dir, paths) else {
+            return;
+        };
+        for child in children {
+            if *truncated {
+                return;
+            }
+            let rel_to_root = child
+                .canon
+                .strip_prefix(root)
+                .ok()
+                .map(|p| {
+                    p.components()
+                        .filter_map(|c| match c {
+                            std::path::Component::Normal(s) => {
+                                Some(s.to_string_lossy().into_owned())
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("/")
+                })
+                .unwrap_or_else(|| child.name.clone());
+            let hit = if match_basename {
+                wildcard_match(pattern, &child.name) || glob_match(pattern, &rel_to_root)
+            } else {
+                glob_match(pattern, &rel_to_root)
+            };
+            if hit {
+                if matches.len() >= max_results {
+                    *truncated = true;
+                    return;
+                }
+                let mut shown = paths.relative_display(&child.canon);
+                if child.is_dir {
+                    shown.push('/');
+                }
+                matches.push(shown);
+            }
+            if child.is_dir && visited.insert(child.canon.clone()) {
+                walk_glob(
+                    &child.canon,
+                    root,
+                    paths,
+                    pattern,
+                    match_basename,
+                    max_results,
+                    visited,
+                    matches,
+                    truncated,
+                );
+            }
+        }
+    }
+
+    walk_glob(
+        &root,
+        &root,
+        paths,
+        &pattern,
+        match_basename,
+        max_results,
+        &mut visited,
+        &mut matches,
+        &mut truncated,
+    );
+
+    if matches.is_empty() {
+        return Ok(ToolOutcome::success(format!(
+            "No files matched pattern \"{pattern}\" under {display}."
+        )));
+    }
+    let mut out = matches.join("\n");
+    if truncated {
+        out.push_str(&format!(
+            "\n[truncated at max_results={max_results}; refine the pattern or path]"
+        ));
+    }
     Ok(ToolOutcome::success(out))
 }
 

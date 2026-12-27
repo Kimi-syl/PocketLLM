@@ -508,6 +508,7 @@ dependencies = [
  "kimi-core",
  "kimi-engine",
  "kimi-provider",
+ "kimi-tools",
  "serde",
  "serde_json",
 ]

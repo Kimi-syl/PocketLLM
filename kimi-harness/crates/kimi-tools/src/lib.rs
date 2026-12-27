@@ -79,7 +79,13 @@ pub(crate) enum ToolKind {
         server_index: usize,
         original_name: String,
     },
+    Host,
 }
+
+/// Callback invoked for tools registered dynamically by an embedding host
+/// (such as PocketLLM on iPadOS providing web search, code execution, and
+/// Kernarium Linux / POSIX shell execution).
+pub type HostToolExecutor = Box<dyn FnMut(&str, &str) -> ToolOutcome + Send>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct ToolDef {
@@ -98,6 +104,7 @@ pub struct ToolRegistry {
     store: Store,
     tools: BTreeMap<String, ToolDef>,
     mcp_clients: Vec<McpClient>,
+    host_executor: Option<HostToolExecutor>,
     closed: bool,
 }
 
@@ -190,8 +197,51 @@ impl ToolRegistry {
             store,
             tools,
             mcp_clients: clients,
+            host_executor: None,
             closed: false,
         })
+    }
+
+    /// Register or override a tool implemented by the embedding host (e.g.
+    /// iOS Swift host tools for `run_shell`, `run_code`, `web_search`, etc.).
+    /// `update_state` is reserved by the runtime and ignored if passed here.
+    pub fn register_host_tool(&mut self, schema: ToolSchema, side_effecting: bool) {
+        let name = schema.function.name.clone();
+        if name.is_empty() || name == "update_state" {
+            return;
+        }
+        self.tools.insert(
+            name,
+            ToolDef {
+                schema,
+                kind: ToolKind::Host,
+                side_effecting,
+            },
+        );
+    }
+
+    /// Remove all previously registered host tools and restore any built-in
+    /// tools that were shadowed by a host override.
+    pub fn clear_host_tools(&mut self) {
+        self.tools.retain(|_, def| !matches!(def.kind, ToolKind::Host));
+        for def in tools::builtin_defs(&self.config) {
+            self.tools
+                .entry(def.schema.function.name.clone())
+                .or_insert(def);
+        }
+    }
+
+    /// Remove a tool by name (e.g. when the user disables an optional tool).
+    /// `update_state` cannot be removed.
+    pub fn unregister_tool(&mut self, name: &str) {
+        if name != "update_state" {
+            self.tools.remove(name);
+        }
+    }
+
+    /// Install or replace the host tool dispatcher callback.
+    pub fn set_host_tool_executor(&mut self, executor: Option<HostToolExecutor>) {
+        self.host_executor = executor;
     }
 
     /// Provider-facing schemas for every tool, sorted deterministically by
@@ -310,6 +360,16 @@ impl ToolRegistry {
                     )));
                 };
                 client.call_tool(&original_name, &args)
+            }
+            ToolKind::Host => {
+                let Some(exec) = self.host_executor.as_mut() else {
+                    return Err(ToolError::Other(format!(
+                        "host tool '{name}' has no registered executor"
+                    )));
+                };
+                let normalized_args = serde_json::to_string(&Value::Object(args))
+                    .unwrap_or_else(|_| args_json.to_string());
+                Ok(exec(name, &normalized_args))
             }
         }
     }
