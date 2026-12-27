@@ -96,8 +96,8 @@ public final class PhononPlayer: @unchecked Sendable {
     public func stop() {
         stateLock.lock()
         defer { stateLock.unlock() }
+        node.stop()
         if engine.isRunning {
-            node.stop()
             node.play()
         }
     }

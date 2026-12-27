@@ -417,10 +417,12 @@ final class PhononTTSEngine: ObservableObject {
                     let stats = try await engine.speak(trimmed) { chunk in
                         player.enqueue(chunk)
                     }
+                    guard !Task.isCancelled else { return }
                     let first = stats.timeToFirstAudio
                     let firstMs = Double(first.components.seconds) * 1000
                         + Double(first.components.attoseconds) / 1e15
                     await MainActor.run {
+                        guard !Task.isCancelled else { return }
                         self?.lastFirstChunkMilliseconds = firstMs
                         self?.lastRealtimeFactor = stats.realtimeFactor
                         appLog(String(format: "tts: first audio %.0f ms · %.1fx realtime · %.1fs audio (%d frames)",
@@ -434,7 +436,9 @@ final class PhononTTSEngine: ObservableObject {
                 } catch is CancellationError {
                     // User stopped playback.
                 } catch {
+                    guard !Task.isCancelled else { return }
                     await MainActor.run {
+                        guard !Task.isCancelled else { return }
                         appLog("tts: speak failed — \(error.localizedDescription); falling back to Apple System Voice", source: "tts")
                         self?.speakWithSystemVoice(trimmed)
                     }
