@@ -51,6 +51,13 @@ targets:
       # without a download. Real-ESRGAN's BSD-3 text ships alongside them.
       - path: Resources
         buildPhase: resources
+      # Prebundled Apache-2.0 Phonon 31M English Core ML model (fetched by
+      # ios-app/fetch-phonon-core.sh). Must be a folder reference so .mlpackage
+      # subtrees and bundle.json keep their relative paths inside the .app.
+      - path: PhononModels/phonon-31m-en
+        type: folder
+        buildPhase: resources
+        optional: true
     dependencies:
       - target: PocketLLMLiveActivity
         embed: true
@@ -85,6 +92,7 @@ targets:
         # arbitrary loads or remote-server mode cannot connect.
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
+        NSLocalNetworkUsageDescription: "PocketLLM hosts an optional local OpenAI-compatible HTTP API so apps on your Wi-Fi network can access your on-device models."
         LSRequiresIPhoneOS: true
         NSSupportsLiveActivities: true
         NSSupportsLiveActivitiesFrequentUpdates: true

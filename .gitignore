@@ -70,6 +70,7 @@ build-x64/
 
 # Phonon runtime: fetched by ios-app/fetch-phonon-core.sh, not committed.
 ios-app/PhononCore/
+ios-app/PhononModels/
 
 # Kimi Harness Rust build outputs (rebuilt in CI for aarch64-apple-ios).
 kimi-harness/target/

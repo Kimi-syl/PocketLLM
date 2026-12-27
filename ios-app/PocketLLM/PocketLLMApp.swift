@@ -12,7 +12,8 @@ struct PocketLLMApp: App {
     /// One TTS engine for the whole app: the Phonon model takes ~0.6 s to load
     /// and ~10 s to compile the first time, so it must not be re-created per view.
     /// It falls back to the system voice when the Phonon package is absent.
-    @StateObject private var speech = PhononTTSEngine()
+    @StateObject private var speech = PhononTTSEngine.shared
+    @StateObject private var localServer = LocalOpenAIServer.shared
     @State private var selectedTab = 0
 
     init() {
@@ -26,10 +27,11 @@ struct PocketLLMApp: App {
                 .environmentObject(settings)
                 .environmentObject(gallery)
                 .environmentObject(speech)
+                .environmentObject(localServer)
                 .onOpenURL { url in
                     // Deep link from Live Activity: pocketllm://agent?session=<id>
                     guard url.scheme == "pocketllm", url.host == "agent" else { return }
-                    selectedTab = 3
+                    selectedTab = 2
                     if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
                        let sid = comps.queryItems?.first(where: { $0.name == "session" })?.value,
                        !sid.isEmpty, sid != "pending" {

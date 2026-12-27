@@ -15,6 +15,13 @@ final class AppSettings: ObservableObject {
     /// app killed for memory. Pair 48k–96k presets with Q4_0 KV cache.
     static let contextChoices = [1024, 2048, 4096, 8192, 16384, 32768, 49152, 65536, 98304]
 
+    /// Slider bounds and quick presets for max output tokens per turn (sized for
+    /// long agent coding / tool-calling responses).
+    static let maxTokensMin = 256
+    static let maxTokensMax = 32768
+    static let maxTokensStep = 256
+    static let maxTokensPresets = [1024, 4096, 8192, 16384, 32768]
+
     /// KV cache quantization presets matching LlamaBridge: 0=F16, 1=Q8_0, 2=Q4_0.
     static let kvCacheChoices: [(id: Int, label: String)] = [
         (2, "Q4_0 (~675 MB @ 96k w/ idx)"),
@@ -52,6 +59,12 @@ final class AppSettings: ObservableObject {
     @Published var systemPrompt: String
     @Published var hfToken: String
     @Published var serverURL: String
+
+    // Embedded local OpenAI-compatible HTTP server settings.
+    @Published var openAIServerPort: Int
+    @Published var openAIServerAllowLAN: Bool
+    @Published var openAIServerAPIKey: String
+    @Published var openAIServerKeepAlive: Bool
 
     /// Raw value of the chat tab's backend choice. Stored as a string so this
     /// file does not depend on a type declared inside a view.
@@ -101,6 +114,9 @@ final class AppSettings: ObservableObject {
         loadMtp = false
         threads = 6
         gpuOffload = true
+        if maxTokens < 8192 {
+            maxTokens = 8192
+        }
     }
 
     var trimmedSystemPrompt: String {
@@ -131,6 +147,10 @@ final class AppSettings: ObservableObject {
         static let systemPrompt = "settings.systemPrompt"
         static let hfToken = "settings.hfToken"
         static let serverURL = "settings.serverURL"
+        static let openAIServerPort = "settings.openAIServerPort"
+        static let openAIServerAllowLAN = "settings.openAIServerAllowLAN"
+        static let openAIServerAPIKey = "settings.openAIServerAPIKey"
+        static let openAIServerKeepAlive = "settings.openAIServerKeepAlive"
         static let lastMode = "settings.lastMode"
         static let searchSort = "settings.searchSort"
     }
@@ -150,8 +170,8 @@ final class AppSettings: ObservableObject {
         enableDFlash = defaults.object(forKey: Key.enableDFlash) as? Bool ?? true
         draftMax = defaults.object(forKey: Key.draftMax) as? Int ?? 3
         loadMtp = defaults.object(forKey: Key.loadMtp) as? Bool ?? false
-        keepAliveAudio = defaults.object(forKey: Key.keepAliveAudio) as? Bool ?? false
-        maxTokens = defaults.object(forKey: Key.maxTokens) as? Int ?? 1024
+        keepAliveAudio = defaults.object(forKey: Key.keepAliveAudio) as? Bool ?? true
+        maxTokens = defaults.object(forKey: Key.maxTokens) as? Int ?? 4096
         temperature = defaults.object(forKey: Key.temperature) as? Double ?? 0.8
         topP = defaults.object(forKey: Key.topP) as? Double ?? 0.95
         topK = defaults.object(forKey: Key.topK) as? Int ?? 40
@@ -160,6 +180,10 @@ final class AppSettings: ObservableObject {
         systemPrompt = defaults.string(forKey: Key.systemPrompt) ?? ""
         hfToken = defaults.string(forKey: Key.hfToken) ?? ""
         serverURL = defaults.string(forKey: Key.serverURL) ?? "http://192.168.1.100:8080/"
+        openAIServerPort = defaults.object(forKey: Key.openAIServerPort) as? Int ?? 8080
+        openAIServerAllowLAN = defaults.object(forKey: Key.openAIServerAllowLAN) as? Bool ?? true
+        openAIServerAPIKey = defaults.string(forKey: Key.openAIServerAPIKey) ?? ""
+        openAIServerKeepAlive = defaults.object(forKey: Key.openAIServerKeepAlive) as? Bool ?? true
         lastMode = defaults.string(forKey: Key.lastMode) ?? "remote"
         searchSort = defaults.string(forKey: Key.searchSort) ?? HuggingFaceClient.Sort.relevance.rawValue
 
@@ -186,6 +210,10 @@ final class AppSettings: ObservableObject {
         persist($systemPrompt, to: Key.systemPrompt)
         persist($hfToken, to: Key.hfToken)
         persist($serverURL, to: Key.serverURL)
+        persist($openAIServerPort, to: Key.openAIServerPort)
+        persist($openAIServerAllowLAN, to: Key.openAIServerAllowLAN)
+        persist($openAIServerAPIKey, to: Key.openAIServerAPIKey)
+        persist($openAIServerKeepAlive, to: Key.openAIServerKeepAlive)
         persist($lastMode, to: Key.lastMode)
         persist($searchSort, to: Key.searchSort)
     }

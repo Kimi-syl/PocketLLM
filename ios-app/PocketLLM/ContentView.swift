@@ -16,23 +16,20 @@ struct ContentView: View {
             ModelsView()
                 .tag(1)
                 .tabItem { Label("Models", systemImage: "square.stack.3d.down.right") }
-            AgentKitView()
-                .tag(2)
-                .tabItem { Label("AgentKit", systemImage: "brain") }
             KimiAgentView()
-                .tag(3)
+                .tag(2)
                 .tabItem { Label("Agent", systemImage: "cpu") }
             SettingsView()
-                .tag(4)
+                .tag(3)
                 .tabItem { Label("Settings", systemImage: "gearshape") }
             ImageGenView()
-                .tag(5)
+                .tag(4)
                 .tabItem { Label("Images", systemImage: "photo") }
             GalleryView()
-                .tag(6)
+                .tag(5)
                 .tabItem { Label("Gallery", systemImage: "photo.on.rectangle.angled") }
             LogView()
-                .tag(7)
+                .tag(6)
                 .tabItem { Label("Logs", systemImage: "doc.text.magnifyingglass") }
         }
         // Load the speech model once, at launch: the first load compiles the

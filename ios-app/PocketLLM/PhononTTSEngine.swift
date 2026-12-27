@@ -1,47 +1,123 @@
 import AVFoundation
 import Foundation
 
-/// On-device text to speech through Gradium's Phonon.
-///
-/// Phonon is a 31M-parameter flow-matching TTS that streams 24 kHz mono audio one
-/// 80 ms frame at a time, with the transformer on the Neural Engine. Speech stops
-/// being a cloud round trip — nothing leaves the device — and the first chunk
-/// arrives while the sentence is still being generated instead of after it.
-///
-/// ## Why Core ML and not ONNX Runtime
-///
-/// The weights ship as safetensors/GGUF, but the only Apple-silicon path the
-/// upstream project supports is its Core ML export driven by a Rust core
-/// (`PhononCore.xcframework`, MIT OR Apache-2.0). Running it through ONNX
-/// Runtime instead would mean adding a second inference runtime to an app that
-/// already links llama.cpp, stable-diffusion.cpp and MLX, and re-implementing
-/// the flow-matching sampler and the Mimi decoder in Swift — which is exactly
-/// what that runtime exists to provide. Core ML also puts the model on the ANE,
-/// keeping it off the GPU that the image and video engines need.
-///
-/// ## Latency
-///
-/// Upstream's own measurements on an iPhone 16 Pro: 12x real time, first audio
-/// at 37 ms on the ANE (16 ms back to back, 55 ms on CPU). A published benchmark
-/// is not a measurement of the phone in hand, so ``lastFirstChunkMilliseconds``
-/// records what this device actually did — taken from the runtime's own
-/// `SpeechStats.timeToFirstAudio`, not from a stopwatch around the call.
-///
-/// ## Availability
-///
-/// Phonon needs iOS 18 and Xcode 16; this app targets iOS 17. The package is
-/// therefore optional: without it this file compiles to a system-voice fallback
-/// and ``state`` reports `.systemFallback`.
+/// On-device text-to-speech manager supporting:
+/// - **Prebundled Phonon 31M** (`gradium/phonon-31m-en`, Apache-2.0, Core ML on Apple Neural Engine)
+/// - **Downloadable Phonon 40M** HuggingFace Core ML packs (Multilingual EN/FR/DE/ES/PT + single-language HQ packs)
+/// - **Apple System Voices** (`AVSpeechSynthesizer` across all installed iOS/iPadOS languages, rates & pitches)
 @MainActor
 final class PhononTTSEngine: ObservableObject {
 
-    /// Where the engine is in its lifecycle. The UI shows this directly, because
-    /// a first load compiles the Core ML models for the device and takes about
-    /// ten seconds: silence with no explanation reads as a hang.
+    static let shared = PhononTTSEngine()
+
+    struct ModelOption: Identifiable, Hashable {
+        let id: String
+        let title: String
+        let subtitle: String
+        let defaultLanguage: String
+        let isSystem: Bool
+        let isPrebundled: Bool
+        let downloadBaseURL: URL?
+    }
+
+    /// Verified Core ML Phonon bundles + Apple System Voice.
+    static let catalog: [ModelOption] = [
+        ModelOption(
+            id: "phonon-31m-en",
+            title: "Phonon 31M · English (Prebundled)",
+            subtitle: "Apache-2.0 · 31M Core ML · ANE streaming",
+            defaultLanguage: "en",
+            isSystem: false,
+            isPrebundled: true,
+            downloadBaseURL: URL(string: "https://huggingface.co/mosiah/phonon-31m-en-coreml/resolve/main/")
+        ),
+        ModelOption(
+            id: "phonon-40m-multilingual",
+            title: "Phonon 40M · Multilingual (HF)",
+            subtitle: "EN / FR / DE / ES / PT · 40M Core ML",
+            defaultLanguage: "en",
+            isSystem: false,
+            isPrebundled: false,
+            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-multilingual-coreml/resolve/main/")
+        ),
+        ModelOption(
+            id: "phonon-40m-en",
+            title: "Phonon 40M · English HQ (HF)",
+            subtitle: "40M English · Core ML ANE",
+            defaultLanguage: "en",
+            isSystem: false,
+            isPrebundled: false,
+            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-en-coreml/resolve/main/")
+        ),
+        ModelOption(
+            id: "phonon-40m-fr",
+            title: "Phonon 40M · French (HF)",
+            subtitle: "40M Français · Core ML ANE",
+            defaultLanguage: "fr",
+            isSystem: false,
+            isPrebundled: false,
+            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-fr-coreml/resolve/main/")
+        ),
+        ModelOption(
+            id: "phonon-40m-de",
+            title: "Phonon 40M · German (HF)",
+            subtitle: "40M Deutsch · Core ML ANE",
+            defaultLanguage: "de",
+            isSystem: false,
+            isPrebundled: false,
+            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-de-coreml/resolve/main/")
+        ),
+        ModelOption(
+            id: "phonon-40m-es",
+            title: "Phonon 40M · Spanish (HF)",
+            subtitle: "40M Español · Core ML ANE",
+            defaultLanguage: "es",
+            isSystem: false,
+            isPrebundled: false,
+            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-es-coreml/resolve/main/")
+        ),
+        ModelOption(
+            id: "phonon-40m-pt",
+            title: "Phonon 40M · Portuguese (HF)",
+            subtitle: "40M Português · Core ML ANE",
+            defaultLanguage: "pt",
+            isSystem: false,
+            isPrebundled: false,
+            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-pt-coreml/resolve/main/")
+        ),
+        ModelOption(
+            id: "apple-system",
+            title: "Apple System Voice (AVSpeech)",
+            subtitle: "All iOS/iPadOS voices (EN/ZH/JA/KO/…)",
+            defaultLanguage: "en",
+            isSystem: true,
+            isPrebundled: true,
+            downloadBaseURL: nil
+        ),
+    ]
+
+    static let languageChoices: [(code: String, label: String)] = [
+        ("en", "English"),
+        ("fr", "French"),
+        ("de", "German"),
+        ("es", "Spanish"),
+        ("pt", "Portuguese"),
+        ("it", "Italian"),
+        ("ja", "Japanese"),
+        ("zh", "Chinese"),
+        ("ko", "Korean"),
+        ("nl", "Dutch"),
+        ("pl", "Polish"),
+        ("sv", "Swedish"),
+        ("no", "Norwegian"),
+        ("fi", "Finnish"),
+        ("ar", "Arabic"),
+        ("hi", "Hindi"),
+        ("none", "Raw (no normalization)"),
+    ]
+
     enum State: Equatable {
-        /// iOS 17, or the package is not in this build: speech uses the system voice.
         case systemFallback
-        /// Supported, but no model folder has been installed or downloaded yet.
         case notInstalled
         case downloading(fraction: Double)
         case loading
@@ -52,112 +128,219 @@ final class PhononTTSEngine: ObservableObject {
     @Published private(set) var state: State = .systemFallback
     @Published private(set) var voices: [String] = []
     @Published private(set) var selectedVoice: String?
-
-    /// Milliseconds from `speak` to the first PCM chunk, for the last utterance.
-    /// The requirement this engine exists to meet is under 50 ms, and the only
-    /// honest way to know is to measure it on the device.
+    @Published private(set) var availableLanguages: [String] = []
     @Published private(set) var lastFirstChunkMilliseconds: Double?
-
-    /// Realtime factor of the last utterance, from the runtime's own stats.
     @Published private(set) var lastRealtimeFactor: Double?
 
-    /// The loaded model and its player.
-    ///
-    /// Held as `AnyObject` because a stored property cannot have an
-    /// `@available(iOS 18)` type in a class that is also compiled for iOS 17 —
-    /// the property would be unreachable but still ill-typed. The concrete holder
-    /// is itself annotated, so every read is a cast inside an availability check
-    /// and the compiler keeps the boundary honest.
+    @Published var selectedModelId: String {
+        didSet {
+            UserDefaults.standard.set(selectedModelId, forKey: Key.modelId)
+        }
+    }
+    @Published var useNeuralEngine: Bool {
+        didSet {
+            UserDefaults.standard.set(useNeuralEngine, forKey: Key.useANE)
+        }
+    }
+    @Published var selectedLanguageCode: String {
+        didSet {
+            UserDefaults.standard.set(selectedLanguageCode, forKey: Key.language)
+            applyLanguage(selectedLanguageCode)
+        }
+    }
+    @Published var selectedSystemVoiceId: String {
+        didSet {
+            UserDefaults.standard.set(selectedSystemVoiceId, forKey: Key.systemVoice)
+        }
+    }
+    @Published var systemRate: Float {
+        didSet {
+            UserDefaults.standard.set(systemRate, forKey: Key.systemRate)
+        }
+    }
+    @Published var systemPitch: Float {
+        didSet {
+            UserDefaults.standard.set(systemPitch, forKey: Key.systemPitch)
+        }
+    }
+
+    private enum Key {
+        static let modelId = "tts.selectedModelId"
+        static let useANE = "tts.useNeuralEngine"
+        static let language = "tts.languageCode"
+        static let systemVoice = "tts.systemVoiceId"
+        static let systemRate = "tts.systemRate"
+        static let systemPitch = "tts.systemPitch"
+    }
+
     @available(iOS 18.0, *)
     private final class Backend {
+        let modelId: String
         let phonon: Phonon
         let player: PhononPlayer
-        init(phonon: Phonon, player: PhononPlayer) {
+        init(modelId: String, phonon: Phonon, player: PhononPlayer) {
+            self.modelId = modelId
             self.phonon = phonon
             self.player = player
         }
     }
     private var backend: AnyObject?
-
-    /// Fallback voice, used on iOS 17 or when no model is installed.
     private var synthesizer: AVSpeechSynthesizer?
-
-    /// The playback task is kept so `stop()` can cancel generation and not only
-    /// the audio already queued: `PhononPlayer.stop()` clears scheduled buffers
-    /// but leaves the producer running.
     private var playback: Task<Void, Never>?
+
+    var selectedOption: ModelOption {
+        Self.catalog.first { $0.id == selectedModelId } ?? Self.catalog[0]
+    }
+
+    var systemVoices: [AVSpeechSynthesisVoice] {
+        AVSpeechSynthesisVoice.speechVoices().sorted { lhs, rhs in
+            if lhs.language != rhs.language { return lhs.language < rhs.language }
+            if lhs.quality != rhs.quality { return lhs.quality.rawValue > rhs.quality.rawValue }
+            return lhs.name < rhs.name
+        }
+    }
+
+    init() {
+        let d = UserDefaults.standard
+        selectedModelId = d.string(forKey: Key.modelId) ?? "phonon-31m-en"
+        useNeuralEngine = d.object(forKey: Key.useANE) as? Bool ?? true
+        selectedLanguageCode = d.string(forKey: Key.language) ?? "en"
+        selectedSystemVoiceId = d.string(forKey: Key.systemVoice)
+            ?? AVSpeechSynthesisVoice(language: "en-US")?.identifier ?? ""
+        systemRate = d.object(forKey: Key.systemRate) as? Float ?? AVSpeechUtteranceDefaultSpeechRate
+        systemPitch = d.object(forKey: Key.systemPitch) as? Float ?? 1.0
+    }
 
     nonisolated static var isSupported: Bool {
         if #available(iOS 18.0, *) { return true }
         return false
     }
 
-    /// Where a downloaded bundle lives, or nil when the package is absent.
-    nonisolated static var installDirectory: URL? {
-        if #available(iOS 18.0, *) { return PhononModels.defaultDirectory }
-        return nil
+    @available(iOS 18.0, *)
+    static func directory(for modelId: String) -> URL {
+        if modelId == "phonon-31m-en" {
+            return PhononModels.defaultDirectory
+        }
+        return URL.applicationSupportDirectory
+            .appending(path: "PhononTTS/\(modelId)", directoryHint: .isDirectory)
     }
 
-    // MARK: - Model installation
+    func isInstalled(_ option: ModelOption) -> Bool {
+        if option.isSystem { return true }
+        guard #available(iOS 18.0, *) else { return false }
+        if PhononModels.isInstalled(at: Self.directory(for: option.id)) { return true }
+        if option.isPrebundled, Self.findBundledModelDirectory() != nil { return true }
+        return false
+    }
 
-    /// Installs the model folder and loads the engine.
-    ///
-    /// Prefers an already-installed bundle in Application Support, then a folder
-    /// the app ships as `Models`. The bundle is deliberately not committed: Phonon
-    /// 31m is Apache-2.0, but the 40M models are CC BY-NC 4.0 and must not ship in
-    /// a paid build, and either way it is tens of megabytes of derived weights
-    /// that belong in a release asset rather than in git.
+    // MARK: - Lifecycle
+
     func prepare() async {
+        await activate(modelId: selectedModelId)
+    }
+
+    func activate(modelId: String) async {
+        selectedModelId = modelId
+        let option = selectedOption
+        if option.isSystem {
+            stop()
+            backend = nil
+            voices = []
+            availableLanguages = []
+            state = .systemFallback
+            appLog("tts: using Apple System Voice", source: "tts")
+            return
+        }
+
         let os = ProcessInfo.processInfo.operatingSystemVersionString
         guard #available(iOS 18.0, *) else {
-            // Say so once, with the version, instead of leaving the UI on
-            // "system voice" and letting it look like the feature is missing.
             state = .systemFallback
-            appLog("tts: Phonon needs iOS 18; this device reports \(os) — using the system voice", source: "tts")
-            return
-        }
-        appLog("tts: \(os) supports Phonon; looking for a model bundle", source: "tts")
-
-        // A bundle installed on a previous launch wins: it is already compiled.
-        if PhononModels.isInstalled() {
-            appLog("tts: using the installed bundle at \(PhononModels.defaultDirectory.path)", source: "tts")
-            await load(at: PhononModels.defaultDirectory)
+            appLog("tts: Phonon needs iOS 18; device reports \(os) — falling back to system voice", source: "tts")
             return
         }
 
-        guard let found = Self.findBundledModelDirectory() else {
-            state = .notInstalled
-            appLog("tts: no model bundle found. Add a folder containing bundle.json to the app as "
-                   + "\"Models\", or download one. Looked in the app bundle and Documents/Models.", source: "tts")
+        if selectedLanguageCode.isEmpty {
+            selectedLanguageCode = option.defaultLanguage
+        }
+
+        let dir = Self.directory(for: option.id)
+        if PhononModels.isInstalled(at: dir) {
+            await load(at: dir, modelId: option.id)
             return
         }
-        appLog("tts: found a model folder at \(found.path)", source: "tts")
-        state = .loading
+
+        if option.isPrebundled, let found = Self.findBundledModelDirectory() {
+            appLog("tts: installing prebundled \(option.id) from \(found.path)", source: "tts")
+            state = .loading
+            do {
+                let installed = try PhononModels.install(bundled: found, to: dir)
+                await load(at: installed, modelId: option.id)
+            } catch {
+                state = .failed(error.localizedDescription)
+                appLog("tts: phonon install failed — \(error.localizedDescription)", source: "tts")
+            }
+            return
+        }
+
+        backend = nil
+        voices = []
+        state = .notInstalled
+        appLog("tts: \(option.id) is not installed yet — tap Download to fetch from Hugging Face", source: "tts")
+    }
+
+    func reloadCurrentBackend() async {
+        await activate(modelId: selectedModelId)
+    }
+
+    func downloadSelectedModel() async {
+        guard let url = selectedOption.downloadBaseURL else { return }
+        await downloadModels(from: url, modelId: selectedOption.id)
+    }
+
+    func downloadModels(from base: URL, modelId: String? = nil) async {
+        let targetId = modelId ?? selectedModelId
+        guard #available(iOS 18.0, *) else {
+            state = .systemFallback
+            return
+        }
+        state = .downloading(fraction: 0)
         do {
-            let directory = try PhononModels.install(bundled: found)
-            await load(at: directory)
+            let dest = Self.directory(for: targetId)
+            let directory = try await PhononModels.download(from: base, to: dest) { [weak self] fraction in
+                Task { @MainActor in self?.state = .downloading(fraction: fraction) }
+            }
+            selectedModelId = targetId
+            if let opt = Self.catalog.first(where: { $0.id == targetId }) {
+                selectedLanguageCode = opt.defaultLanguage
+            }
+            state = .loading
+            await load(at: directory, modelId: targetId)
         } catch {
             state = .failed(error.localizedDescription)
-            appLog("tts: phonon install failed — \(error.localizedDescription)", source: "tts")
+            appLog("tts: phonon download failed — \(error.localizedDescription)", source: "tts")
         }
     }
 
-    /// Finds a model folder wherever it was actually put.
-    ///
-    /// Upstream ships the bundle as `phonon-31m-en/` and asks you to rename it to
-    /// `Models`. Requiring exactly that name means a correctly downloaded folder
-    /// that kept its original name is invisible, which reads as "the model is not
-    /// there". So any folder containing a `bundle.json` is accepted: the app
-    /// bundle first (a folder reference), then Documents/Models, which is where
-    /// a user can drop one through the Files app without rebuilding.
+    func deleteDownloadedModel(_ option: ModelOption) {
+        guard !option.isSystem, #available(iOS 18.0, *) else { return }
+        let dir = Self.directory(for: option.id)
+        if selectedModelId == option.id {
+            stop()
+            backend = nil
+            voices = []
+            state = .notInstalled
+        }
+        try? FileManager.default.removeItem(at: dir)
+        appLog("tts: deleted \(option.id)", source: "tts")
+    }
+
     nonisolated static func findBundledModelDirectory() -> URL? {
         var candidates: [URL] = []
-        for name in ["Models", "phonon-31m-en", "phonon-31m-en-coreml"] {
+        for name in ["phonon-31m-en", "Models", "phonon-31m-en-coreml"] {
             if let url = Bundle.main.url(forResource: name, withExtension: nil) {
                 candidates.append(url)
             }
         }
-        // Anything the user dropped into Documents/Models (or Documents itself).
         if let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first {
             candidates.append(docs)
             let models = docs.appendingPathComponent("Models", isDirectory: true)
@@ -172,72 +355,61 @@ final class PhononTTSEngine: ObservableObject {
         }
     }
 
-    /// Downloads the model folder on first run instead of bundling it.
-    ///
-    /// `base` must serve the exported folder's `bundle.json` and its files. Each
-    /// file is verified against its size and SHA-256 and an interrupted download
-    /// resumes, so a flaky connection costs time rather than the whole fetch.
-    func downloadModels(from base: URL) async {
-        if #available(iOS 18.0, *) {
-            state = .downloading(fraction: 0)
-            do {
-                let directory = try await PhononModels.download(from: base) { [weak self] fraction in
-                    Task { @MainActor in self?.state = .downloading(fraction: fraction) }
-                }
-                state = .loading
-                await load(at: directory)
-            } catch {
-                state = .failed(error.localizedDescription)
-                appLog("tts: phonon download failed — \(error.localizedDescription)", source: "tts")
-            }
-            return
-        }
-        state = .systemFallback
+    @available(iOS 18.0, *)
+    private static func phononLanguage(for code: String) -> Language {
+        Language(rawValue: code) ?? .english
     }
 
     @available(iOS 18.0, *)
-    private func load(at directory: URL) async {
+    private func load(at directory: URL, modelId: String) async {
         state = .loading
         let started = CFAbsoluteTimeGetCurrent()
+        let unit: ComputeUnit = useNeuralEngine ? .neuralEngine : .cpu
+        let lang = Self.phononLanguage(for: selectedLanguageCode)
         do {
-            // The first load after an install compiles the models for this
-            // device (~10 s on an iPhone 16 Pro); say so rather than look hung.
             if Phonon.needsCompiling(directory) {
-                appLog("tts: compiling Core ML models for this device (first run only)", source: "tts")
+                appLog("tts: compiling Core ML models for \(modelId) (first run only)", source: "tts")
             }
-            let engine = try await Phonon.load(models: directory, language: .english)
+            let engine = try await Phonon.load(models: directory, language: lang, computeUnit: unit)
             let audioPlayer = try PhononPlayer()
-            backend = Backend(phonon: engine, player: audioPlayer)
+            backend = Backend(modelId: modelId, phonon: engine, player: audioPlayer)
             voices = engine.voices
             selectedVoice = engine.voice
+            availableLanguages = engine.languages
             state = .ready
-            appLog(String(format: "tts: phonon ready in %.2fs · %d voices · %.0f Hz",
+            appLog(String(format: "tts: %@ ready in %.2fs · %d voices · %@ · %.0f Hz",
+                          modelId,
                           CFAbsoluteTimeGetCurrent() - started,
-                          engine.voices.count, Phonon.sampleRate), source: "tts")
+                          engine.voices.count,
+                          useNeuralEngine ? "ANE" : "CPU",
+                          Phonon.sampleRate), source: "tts")
         } catch {
             state = .failed(error.localizedDescription)
             appLog("tts: phonon load failed — \(error.localizedDescription)", source: "tts")
         }
     }
 
-    // MARK: - Speaking
+    private func applyLanguage(_ code: String) {
+        if #available(iOS 18.0, *), let engine = (backend as? Backend)?.phonon {
+            let lang = Self.phononLanguage(for: code)
+            Task {
+                try? await engine.setLanguage(lang)
+            }
+        }
+    }
 
-    /// Speaks `text`, streaming each 80 ms chunk to the speaker as it is produced.
+    // MARK: - Speaking & Synthesis
+
     func speak(_ text: String) {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         stop()
 
-        if #available(iOS 18.0, *), let backend = backend as? Backend {
+        if !selectedOption.isSystem, #available(iOS 18.0, *), let backend = backend as? Backend {
             let engine = backend.phonon
             let player = backend.player
             playback = Task { [weak self] in
                 do {
-                    // `speak` delivers each chunk on a background thread and
-                    // `enqueue` is safe from any thread. The runtime reports
-                    // time-to-first-audio itself, which is the number worth
-                    // trusting: it is measured inside the generator, not around
-                    // the call, so it excludes none of the model's own work.
                     let stats = try await engine.speak(trimmed) { chunk in
                         player.enqueue(chunk)
                     }
@@ -251,7 +423,7 @@ final class PhononTTSEngine: ObservableObject {
                                       firstMs, stats.realtimeFactor, stats.audioSeconds), source: "tts")
                     }
                 } catch is CancellationError {
-                    // Stopped by the user; not a failure.
+                    // User stopped playback.
                 } catch {
                     await MainActor.run {
                         appLog("tts: speak failed — \(error.localizedDescription)", source: "tts")
@@ -261,20 +433,34 @@ final class PhononTTSEngine: ObservableObject {
             return
         }
 
-        // iOS 17, or no model installed: the system voice keeps the feature
-        // working, just without the local model's quality.
         let synth = synthesizer ?? AVSpeechSynthesizer()
         synthesizer = synth
         let utterance = AVSpeechUtterance(string: trimmed)
-        utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+        if !selectedSystemVoiceId.isEmpty, let voice = AVSpeechSynthesisVoice(identifier: selectedSystemVoiceId) {
+            utterance.voice = voice
+        } else {
+            utterance.voice = AVSpeechSynthesisVoice(language: "en-US")
+        }
+        utterance.rate = min(AVSpeechUtteranceMaximumSpeechRate, max(AVSpeechUtteranceMinimumSpeechRate, systemRate))
+        utterance.pitchMultiplier = min(2.0, max(0.5, systemPitch))
         synth.speak(utterance)
     }
 
-    /// Stops generation and clears audio already scheduled.
-    ///
-    /// Both halves are needed: cancelling the task stops the model at the next
-    /// chunk, and `stop()` clears what is already queued — cancelling alone
-    /// leaves up to a second of speech playing.
+    /// Synthesizes `text` into a 24 kHz 16-bit mono PCM WAV for the local OpenAI
+    /// `/v1/audio/speech` endpoint using the active Phonon Core ML backend.
+    func synthesizeWAV(_ text: String, voice: String? = nil) async throws -> Data {
+        guard #available(iOS 18.0, *), let backend = backend as? Backend else {
+            throw NSError(domain: "PhononTTS", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "Phonon TTS model is not ready. Open Settings → Speech to load or download a Phonon bundle."
+            ])
+        }
+        if let voice, !voice.isEmpty, backend.phonon.voices.contains(voice), backend.phonon.voice != voice {
+            try await backend.phonon.setVoice(voice)
+        }
+        let samples = try await backend.phonon.synthesize(text)
+        return Self.encodePCM16WAV(samples: samples, sampleRate: UInt32(Phonon.sampleRate))
+    }
+
     func stop() {
         playback?.cancel()
         playback = nil
@@ -284,8 +470,6 @@ final class PhononTTSEngine: ObservableObject {
         synthesizer?.stopSpeaking(at: .immediate)
     }
 
-    /// Switches voice. The runtime re-conditions the model (~0.6 s), so this
-    /// applies to the next utterance rather than mid-sentence.
     func setVoice(_ name: String) {
         if #available(iOS 18.0, *), let engine = (backend as? Backend)?.phonon {
             Task {
@@ -301,5 +485,33 @@ final class PhononTTSEngine: ObservableObject {
             return
         }
         selectedVoice = name
+    }
+
+    private static func encodePCM16WAV(samples: [Float], sampleRate: UInt32) -> Data {
+        let dataSize = UInt32(samples.count * 2)
+        let chunkSize = 36 + dataSize
+        var data = Data(capacity: Int(44 + dataSize))
+        func appendLE<T: FixedWidthInteger>(_ v: T) {
+            var le = v.littleEndian
+            withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
+        }
+        data.append(contentsOf: Array("RIFF".utf8))
+        appendLE(chunkSize)
+        data.append(contentsOf: Array("WAVEfmt ".utf8))
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))
+        appendLE(UInt16(1))
+        appendLE(sampleRate)
+        appendLE(sampleRate * 2)
+        appendLE(UInt16(2))
+        appendLE(UInt16(16))
+        data.append(contentsOf: Array("data".utf8))
+        appendLE(dataSize)
+        for s in samples {
+            let clamped = max(-1.0, min(1.0, s))
+            let pcm = Int16(clamped * 32767.0)
+            appendLE(pcm)
+        }
+        return data
     }
 }

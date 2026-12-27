@@ -120,10 +120,11 @@ final class KimiAgentEngine: ObservableObject {
     private func ensureHandle() -> OpaquePointer? {
         if let handle {
             let settings = AppSettings.shared
+            let maxOut = min(max(4096, settings.contextSize / 2), max(256, settings.maxTokens))
             if let raw = kimi_agent_update_limits(
                 handle,
                 UInt32(max(1024, settings.contextSize)),
-                UInt32(min(4096, max(256, settings.maxTokens))),
+                UInt32(maxOut),
                 UInt8(min(95, max(40, settings.autoCompactPct)))
             ) {
                 kimi_agent_free_string(raw)
@@ -132,6 +133,7 @@ final class KimiAgentEngine: ObservableObject {
         }
 
         let settings = AppSettings.shared
+        let maxOut = min(max(4096, settings.contextSize / 2), max(256, settings.maxTokens))
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         let modelLabel = LocalEngine.shared.loadedModelName
         let created = workspaceURL.path.withCString { wsPtr in
@@ -142,7 +144,7 @@ final class KimiAgentEngine: ObservableObject {
                         dataPtr,
                         modelPtr,
                         UInt32(max(1024, settings.contextSize)),
-                        UInt32(min(4096, max(256, settings.maxTokens))),
+                        UInt32(maxOut),
                         3000,
                         4,
                         UInt8(min(95, max(40, settings.autoCompactPct))),

@@ -94,13 +94,16 @@ private enum RepoTree {
 struct ModelsView: View {
     @EnvironmentObject var store: ModelStore
     @EnvironmentObject var settings: AppSettings
+    @ObservedObject private var local = LocalEngine.shared
     @State private var query = ""
     @State private var kind: ModelStore.Kind = .gguf
     @State private var showImporter = false
+    @State private var includeDFlash = true
 
     var body: some View {
         NavigationStack {
             List {
+                if kind == .gguf { recommendedQwen4Section }
                 if kind == .image { bundlesSection }
                 installedSection
                 if !store.downloads.isEmpty {
@@ -138,6 +141,85 @@ struct ModelsView: View {
                     }
                 }
             }
+        }
+    }
+
+    private var recommendedQwen4Section: some View {
+        let installedURL = store.optimisedQwen4URL
+        let hasDFlash = store.isOptimisedQwen4DFlashInstalled
+        let active = store.optimisedQwen4Downloads
+        let isDownloading = !active.isEmpty
+        let avgProgress = active.isEmpty ? 0 : active.map(\.progress).reduce(0, +) / Double(active.count)
+
+        return Section {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("Qwen4-35B-A3B · Optimised")
+                            .font(.headline)
+                        Text("UD-IQ1_M (2 shards · ~20.8 GB) + DFlash2 Q8_0 (411 MB)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    if installedURL != nil {
+                        Label(hasDFlash ? "Ready" : "Installed", systemImage: "checkmark.seal.fill")
+                            .font(.caption.weight(.semibold))
+                            .foregroundStyle(.green)
+                    }
+                }
+
+                Toggle("Include DFlash2 speculative drafter (+411 MB)", isOn: $includeDFlash)
+                    .font(.caption)
+
+                if isDownloading {
+                    VStack(alignment: .leading, spacing: 4) {
+                        ProgressView(value: avgProgress)
+                        Text("Downloading \(active.count) file(s) · \(Int(avgProgress * 100))%")
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
+                } else if let url = installedURL {
+                    HStack(spacing: 10) {
+                        Button {
+                            settings.applyQwen4iPadSafePreset()
+                            local.load(
+                                url: url,
+                                contextSize: Int32(settings.contextSize),
+                                threads: settings.threads,
+                                gpuLayers: settings.gpuOffload ? LocalEngine.allLayers : 0,
+                                kvCacheType: Int32(settings.kvCacheType)
+                            )
+                        } label: {
+                            Label("Load Optimised Qwen4", systemImage: "bolt.fill")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+
+                        if includeDFlash && !hasDFlash {
+                            Button("Add DFlash2") {
+                                store.downloadOptimisedQwen4(includeDFlash: true)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        }
+                    }
+                } else {
+                    Button {
+                        store.downloadOptimisedQwen4(includeDFlash: includeDFlash)
+                    } label: {
+                        Label("1-Click Download Qwen4 + M2 Preset", systemImage: "arrow.down.circle.fill")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            }
+            .padding(.vertical, 4)
+        } header: {
+            Text("Recommended for iPad Air M2")
+        } footer: {
+            Text("Downloads both UD-IQ1_M GGUF shards and companion DFlash2 drafter from unsloth/Qwen4-35B-A3B-GGUF and applies the 96k Q4_0 KV + PocketMoE preset automatically.")
+                .font(.footnote)
         }
     }
 

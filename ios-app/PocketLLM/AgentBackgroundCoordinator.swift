@@ -7,20 +7,10 @@ import os
 import ActivityKit
 #endif
 
-/// Coordinates iPadOS background survival, Live Activities, idle-timer locking,
-/// and graceful expiration checkpointing for long-running local Qwen4 / Kimi Agent tasks.
-///
-/// Honest platform note:
-/// - **ActivityKit Live Activities alone do NOT prevent iPadOS from suspending
-///   or Jetsam-killing an app.** They render status on the Lock Screen / Dynamic
-///   Island and give one-tap deep-link resume (`pocketllm://agent?session=...`).
-/// - Real survival combines:
-///   1. `isIdleTimerDisabled = true` while actively generating in the foreground.
-///   2. `beginBackgroundTask` (~30s grace window) with automatic capsule compaction
-///      + KV flush inside the expiration handler so zero work is lost.
-///   3. Opt-in silent `AVAudioSession` keep-alive (only when explicitly enabled in
-///      Settings; Apple may still Jetsam-kill processes that exceed RAM limits).
-///   4. `BGProcessingTaskScheduler` registration for idle SQLite compaction/maintenance.
+/// Coordinates iPadOS background survival, Live Activities, ProcessInfo priority
+/// assertions, auto-renewing UIKit background tasks, resilient silent audio
+/// keep-alive, and proactive Jetsam memory-pressure checkpointing for both
+/// long-running local Qwen4 / Kimi Agent tasks and the embedded OpenAI server.
 final class AgentBackgroundCoordinator: ObservableObject {
 
     static let shared = AgentBackgroundCoordinator()
@@ -29,17 +19,44 @@ final class AgentBackgroundCoordinator: ObservableObject {
     @Published private(set) var liveActivityActive = false
     @Published private(set) var backgroundTaskActive = false
     @Published private(set) var keepAliveAudioActive = false
+    @Published private(set) var serverKeepAliveActive = false
     @Published private(set) var lastBackgroundNote: String = ""
 
     private var bgTaskId: UIBackgroundTaskIdentifier = .invalid
+    private var renewTimer: DispatchSourceTimer?
+    private var processActivity: NSObjectProtocol?
     private var silentPlayer: AVAudioPlayer?
     private var onExpiration: (() -> Void)?
+
+    private var agentRunActive = false
+    private var serverWantsAudio = false
+    private var agentWantsAudio = false
+
+    private var memoryPressureSource: DispatchSourceMemoryPressure?
+    private var observers: [NSObjectProtocol] = []
 
     #if canImport(ActivityKit)
     private var currentActivity: Activity<AgentActivityAttributes>?
     #endif
 
-    private init() {}
+    private init() {
+        installLifecycleAndPressureObservers()
+    }
+
+    deinit {
+        for obs in observers {
+            NotificationCenter.default.removeObserver(obs)
+        }
+        memoryPressureSource?.cancel()
+    }
+
+    private var anyActiveWorkload: Bool {
+        agentRunActive || serverKeepAliveActive
+    }
+
+    private var shouldRunAudioKeepAlive: Bool {
+        (agentRunActive && agentWantsAudio) || (serverKeepAliveActive && serverWantsAudio)
+    }
 
     /// Register the background processing task once at app launch.
     func registerBackgroundTasks() {
@@ -55,22 +72,133 @@ final class AgentBackgroundCoordinator: ObservableObject {
         let request = BGProcessingTaskRequest(identifier: Self.bgTaskIdentifier)
         request.requiresNetworkConnectivity = false
         request.requiresExternalPower = false
+        request.earliestBeginDate = Date(timeIntervalSinceNow: 60)
         do {
             try BGTaskScheduler.shared.submit(request)
         } catch {
-            // Expected on Simulator or when disabled in Settings.
+            // Expected on Simulator or when Background App Refresh is disabled.
         }
     }
 
     private func handleMaintenanceTask(_ task: BGTask) {
         task.expirationHandler = {
+            #if POCKETMOE_STANDALONE
+            LocalEngine.shared.checkpointPocketMoE()
+            #endif
             task.setTaskCompleted(success: false)
         }
+        #if POCKETMOE_STANDALONE
+        LocalEngine.shared.checkpointPocketMoE()
+        #endif
         KimiAgentEngine.shared.compactIfNeeded(reason: "bg_maintenance")
         task.setTaskCompleted(success: true)
     }
 
-    // MARK: - Run Lifecycle
+    // MARK: - Observers (Lifecycle, Audio Interruption, Kernel Memory Pressure)
+
+    private func installLifecycleAndPressureObservers() {
+        let nc = NotificationCenter.default
+
+        observers.append(nc.addObserver(
+            forName: UIApplication.didEnterBackgroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            #if POCKETMOE_STANDALONE
+            LocalEngine.shared.checkpointPocketMoE()
+            #endif
+            if self.anyActiveWorkload {
+                self.renewUIKitBackgroundTask()
+                if self.shouldRunAudioKeepAlive && !self.keepAliveAudioActive {
+                    self.startSilentAudioKeepAlive()
+                }
+                self.scheduleMaintenance()
+                self.lastBackgroundNote = self.keepAliveAudioActive
+                    ? "Backgrounded · checkpoint saved · audio + task renewal active"
+                    : "Backgrounded · checkpoint saved · grace window active"
+            }
+        })
+
+        observers.append(nc.addObserver(
+            forName: UIApplication.willEnterForegroundNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            if self.anyActiveWorkload {
+                self.lastBackgroundNote = "Foregrounded · active session healthy"
+            }
+        })
+
+        observers.append(nc.addObserver(
+            forName: AVAudioSession.interruptionNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] note in
+            guard let self, self.shouldRunAudioKeepAlive else { return }
+            guard let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                  let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+            if type == .ended {
+                self.startSilentAudioKeepAlive()
+                self.lastBackgroundNote = "Audio interruption ended · keep-alive resumed"
+            }
+        })
+
+        observers.append(nc.addObserver(
+            forName: AVAudioSession.mediaServicesWereResetNotification,
+            object: AVAudioSession.sharedInstance(),
+            queue: .main
+        ) { [weak self] _ in
+            guard let self, self.shouldRunAudioKeepAlive else { return }
+            self.startSilentAudioKeepAlive()
+        })
+
+        // Kernel-level Jetsam early warning: checkpoint state & trim before kill.
+        let source = DispatchSource.makeMemoryPressureSource(
+            eventMask: [.warning, .critical],
+            queue: .main
+        )
+        source.setEventHandler { [weak self] in
+            guard let self else { return }
+            let event = source.data
+            let freeMB = Int(os_proc_available_memory() / (1024 * 1024))
+            #if POCKETMOE_STANDALONE
+            LocalEngine.shared.checkpointPocketMoE()
+            #endif
+            if event.contains(.critical) {
+                self.lastBackgroundNote = "Critical memory pressure (\(freeMB) MB free) — checkpointed"
+                appLog("memory pressure critical (\(freeMB) MB free) — checkpointed", source: "agent")
+                KimiAgentEngine.shared.compactIfNeeded(reason: "memory_critical")
+            } else if event.contains(.warning) {
+                self.lastBackgroundNote = "Memory pressure warning (\(freeMB) MB free) — checkpointed"
+                appLog("memory pressure warning (\(freeMB) MB free) — checkpointed", source: "agent")
+            }
+        }
+        source.resume()
+        memoryPressureSource = source
+    }
+
+    // MARK: - Local OpenAI Server Keep-Alive
+
+    func beginServerKeepAlive(port: Int, enableKeepAliveAudio: Bool) {
+        DispatchQueue.main.async {
+            self.serverKeepAliveActive = true
+            self.serverWantsAudio = enableKeepAliveAudio
+            self.syncSurvivalAssertions()
+            self.lastBackgroundNote = "OpenAI server :\(port) active" + (self.keepAliveAudioActive ? " (audio keep-alive)" : "")
+        }
+    }
+
+    func endServerKeepAlive() {
+        DispatchQueue.main.async {
+            self.serverKeepAliveActive = false
+            self.serverWantsAudio = false
+            self.syncSurvivalAssertions()
+        }
+    }
+
+    // MARK: - Agent Run Lifecycle
 
     func beginRun(
         sessionId: String,
@@ -81,18 +209,16 @@ final class AgentBackgroundCoordinator: ObservableObject {
     ) {
         self.onExpiration = onExpiration
         DispatchQueue.main.async {
-            UIApplication.shared.isIdleTimerDisabled = true
-            self.beginUIKitBackgroundTask()
-            if enableKeepAliveAudio {
-                self.startSilentAudioKeepAlive()
-            }
+            self.agentRunActive = true
+            self.agentWantsAudio = enableKeepAliveAudio
+            self.syncSurvivalAssertions()
             self.startLiveActivity(
                 sessionId: sessionId,
                 taskTitle: taskTitle,
                 modelName: modelName
             )
             self.lastBackgroundNote = enableKeepAliveAudio
-                ? "Live Activity + silent audio keep-alive active"
+                ? "Live Activity + auto-renewing BG task + silent audio keep-alive active"
                 : "Live Activity + background checkpoint active"
         }
     }
@@ -122,7 +248,7 @@ final class AgentBackgroundCoordinator: ObservableObject {
             stepSummary: stepSummary
         )
         Task {
-            await activity.update(ActivityContent(state: state, staleDate: Date().addingTimeInterval(60)))
+            await activity.update(ActivityContent(state: state, staleDate: Date().addingTimeInterval(90)))
         }
         #endif
     }
@@ -140,9 +266,9 @@ final class AgentBackgroundCoordinator: ObservableObject {
     ) {
         onExpiration = nil
         DispatchQueue.main.async {
-            UIApplication.shared.isIdleTimerDisabled = false
-            self.stopSilentAudioKeepAlive()
-            self.endUIKitBackgroundTask()
+            self.agentRunActive = false
+            self.agentWantsAudio = false
+            self.syncSurvivalAssertions()
             self.endLiveActivity(
                 status: finalStatus,
                 modelName: modelName,
@@ -158,19 +284,78 @@ final class AgentBackgroundCoordinator: ObservableObject {
         scheduleMaintenance()
     }
 
-    // MARK: - UIKit Background Task
+    // MARK: - Unified Survival Assertions
 
-    private func beginUIKitBackgroundTask() {
-        endUIKitBackgroundTask()
-        bgTaskId = UIApplication.shared.beginBackgroundTask(withName: "KimiAgentRun") { [weak self] in
+    private func syncSurvivalAssertions() {
+        if anyActiveWorkload {
+            UIApplication.shared.isIdleTimerDisabled = true
+            if processActivity == nil {
+                processActivity = ProcessInfo.processInfo.beginActivity(
+                    options: [.userInitiated, .idleSystemSleepDisabled],
+                    reason: "PocketLLM on-device inference / OpenAI API server"
+                )
+            }
+            if bgTaskId == .invalid {
+                renewUIKitBackgroundTask()
+            }
+            if shouldRunAudioKeepAlive {
+                if !keepAliveAudioActive {
+                    startSilentAudioKeepAlive()
+                }
+                startBackgroundTaskRenewalTimer()
+            } else {
+                stopBackgroundTaskRenewalTimer()
+                stopSilentAudioKeepAlive()
+            }
+        } else {
+            UIApplication.shared.isIdleTimerDisabled = false
+            if let activity = processActivity {
+                ProcessInfo.processInfo.endActivity(activity)
+                processActivity = nil
+            }
+            stopBackgroundTaskRenewalTimer()
+            stopSilentAudioKeepAlive()
+            endUIKitBackgroundTask()
+        }
+    }
+
+    // MARK: - Auto-Renewing UIKit Background Task
+
+    private func startBackgroundTaskRenewalTimer() {
+        guard renewTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: .main)
+        // Renew every 20s (overlapping new task before ending old task) while
+        // audio keep-alive keeps the app eligible for background execution.
+        timer.schedule(deadline: .now() + 20, repeating: 20)
+        timer.setEventHandler { [weak self] in
+            guard let self, self.anyActiveWorkload, self.keepAliveAudioActive else { return }
+            self.renewUIKitBackgroundTask()
+        }
+        timer.resume()
+        renewTimer = timer
+    }
+
+    private func stopBackgroundTaskRenewalTimer() {
+        renewTimer?.cancel()
+        renewTimer = nil
+    }
+
+    private func renewUIKitBackgroundTask() {
+        let previous = bgTaskId
+        let next = UIApplication.shared.beginBackgroundTask(withName: "PocketLLMWorkload") { [weak self] in
             guard let self else { return }
-            self.lastBackgroundNote = "iPadOS expiring background window — checkpointing capsule"
+            self.lastBackgroundNote = "iPadOS expiring background window — checkpointing state"
             self.onExpiration?()
             #if POCKETMOE_STANDALONE
             LocalEngine.shared.checkpointPocketMoE()
             #endif
+            self.stopBackgroundTaskRenewalTimer()
             self.stopSilentAudioKeepAlive()
             self.endUIKitBackgroundTask()
+        }
+        bgTaskId = next
+        if previous != .invalid && previous != next {
+            UIApplication.shared.endBackgroundTask(previous)
         }
         backgroundTaskActive = (bgTaskId != .invalid)
     }
@@ -248,7 +433,7 @@ final class AgentBackgroundCoordinator: ObservableObject {
             cachedTokens: cachedTokens,
             tokPerSec: tokPerSec,
             freeMemoryMB: freeMemoryMB,
-            stepSummary: summary
+            summary: summary
         )
         Task {
             await activity.end(
@@ -268,7 +453,7 @@ final class AgentBackgroundCoordinator: ObservableObject {
         #endif
     }
 
-    // MARK: - Opt-in Silent Audio Keep-Alive
+    // MARK: - Resilient Silent Audio Keep-Alive
 
     private func startSilentAudioKeepAlive() {
         stopSilentAudioKeepAlive()
@@ -279,7 +464,8 @@ final class AgentBackgroundCoordinator: ObservableObject {
             let wav = Self.makeSilentWAV(durationSeconds: 1.0, sampleRate: 8000)
             let player = try AVAudioPlayer(data: wav)
             player.numberOfLoops = -1
-            player.volume = 0.0
+            // Very low non-zero gain avoids iOS audio-engine idle suspension while staying inaudible.
+            player.volume = 0.0001
             player.prepareToPlay()
             player.play()
             silentPlayer = player
@@ -309,13 +495,13 @@ final class AgentBackgroundCoordinator: ObservableObject {
         data.append(contentsOf: Array("RIFF".utf8))
         appendLE(chunkSize)
         data.append(contentsOf: Array("WAVEfmt ".utf8))
-        appendLE(UInt32(16))        // PCM fmt chunk size
-        appendLE(UInt16(1))         // PCM format
-        appendLE(UInt16(1))         // mono
+        appendLE(UInt32(16))
+        appendLE(UInt16(1))
+        appendLE(UInt16(1))
         appendLE(sampleRate)
-        appendLE(sampleRate * 2)    // byte rate
-        appendLE(UInt16(2))         // block align
-        appendLE(UInt16(16))        // bits per sample
+        appendLE(sampleRate * 2)
+        appendLE(UInt16(2))
+        appendLE(UInt16(16))
         data.append(contentsOf: Array("data".utf8))
         appendLE(dataSize)
         data.append(Data(count: Int(dataSize)))

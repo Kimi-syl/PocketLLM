@@ -221,10 +221,17 @@ jobs:
           mkdir -p ios-app/Frameworks
           cp -R core/build/XCFrameworks/Release/PocketLLMKit.xcframework ios-app/Frameworks/
 
-      # The Phonon runtime is a ~50 MB prebuilt static library, kept out of git
-      # for the same reason llama.cpp and stable-diffusion.cpp are. It is pinned
-      # by the checksum upstream's Package.swift uses for this release.
-      - name: Fetch Phonon Core ML runtime
+      # The Phonon runtime (~50 MB) + prebundled Apache-2.0 Phonon 31M English
+      # Core ML bundle (~137 MB) are fetched and cached out of git.
+      - name: Restore Phonon runtime and 31M model bundle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios-app/PhononCore
+            ios-app/PhononModels
+          key: ${{ runner.os }}-phonon-${{ hashFiles('ios-app/fetch-phonon-core.sh') }}
+
+      - name: Fetch Phonon Core ML runtime and prebundled 31M model
         run: |
           cd ios-app && ./fetch-phonon-core.sh
 
@@ -240,20 +247,20 @@ jobs:
           mkdir -p ios-app/KimiHarnessCore/lib
           cp kimi-harness/target/aarch64-apple-ios/release/libkimi_ffi.a ios-app/KimiHarnessCore/lib/libkimi_ffi.a
 
-      - name: Require a pinned PocketMoE commit
-        if: inputs.pocketmoe_ref != ''
+      - name: Resolve pinned PocketMoE commit
+        id: pmoe
         env:
-          PMOE_REF: ${{ inputs.pocketmoe_ref }}
-        run: '[[ "$PMOE_REF" =~ ^[0-9a-fA-F]{40}$ ]]'
+          PMOE_REF: ${{ inputs.pocketmoe_ref != '' && inputs.pocketmoe_ref || '44b90699f28a141f5da94e1a4a0164095c33f095' }}
+        run: |
+          [[ "$PMOE_REF" =~ ^[0-9a-fA-F]{40}$ ]]
+          echo "ref=$PMOE_REF" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
-        if: inputs.pocketmoe_ref != ''
         with:
           repository: Kimi-syl/PocketMoE
-          ref: ${{ inputs.pocketmoe_ref }}
+          ref: ${{ steps.pmoe.outputs.ref }}
           path: pocketmoe-source
           persist-credentials: false
       - name: Build independent PocketMoE library for the device
-        if: inputs.pocketmoe_ref != ''
         run: |
           bash ios-app/build-pocketmoe.sh pocketmoe-source
           echo "PMOE_SWIFT_FLAGS=POCKETMOE_STANDALONE" >> "$GITHUB_ENV"
