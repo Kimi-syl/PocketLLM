@@ -25,10 +25,6 @@ on:
     # the same build on the `xcode-27` preview image (macOS 27, Xcode 27) to see
     # what a newer SDK changes before it becomes the default.
     inputs:
-      pocketmoe_ref:
-        description: "Optional full commit SHA from Kimi-syl/PocketMoE for the experimental text backend"
-        required: false
-        type: string
       runner:
         description: "Runner image label"
         default: "macos-26"
@@ -48,6 +44,8 @@ env:
   # on-demand mmap PLE table loading (`LLAMA_LAZY_MODE_ON`), `moe_cache_size`,
   # and `mtmd_helper_init_opt_default()`.
   LLAMA_COMMIT: 9835ebd03ce75497e8c6ab04397d1ef4a5c47ebe
+  # Standalone Rust + Metal Qwen4/DFlash2 engine pinned to an audited commit SHA.
+  POCKETMOE_COMMIT: 44b90699f28a141f5da94e1a4a0164095c33f095
   # Image generation engine. Pinned like llama.cpp so both platforms
   # build the same code.
   # e6370bf093c = upstream "perf: avoid redundant MOSS QKV and value layout
@@ -247,17 +245,10 @@ jobs:
           mkdir -p ios-app/KimiHarnessCore/lib
           cp kimi-harness/target/aarch64-apple-ios/release/libkimi_ffi.a ios-app/KimiHarnessCore/lib/libkimi_ffi.a
 
-      - name: Resolve pinned PocketMoE commit
-        id: pmoe
-        env:
-          PMOE_REF: ${{ inputs.pocketmoe_ref != '' && inputs.pocketmoe_ref || '44b90699f28a141f5da94e1a4a0164095c33f095' }}
-        run: |
-          [[ "$PMOE_REF" =~ ^[0-9a-fA-F]{40}$ ]]
-          echo "ref=$PMOE_REF" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
           repository: Kimi-syl/PocketMoE
-          ref: ${{ steps.pmoe.outputs.ref }}
+          ref: ${{ env.POCKETMOE_COMMIT }}
           path: pocketmoe-source
           persist-credentials: false
       - name: Build independent PocketMoE library for the device
