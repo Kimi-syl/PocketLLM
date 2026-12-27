@@ -160,6 +160,12 @@ final class KimiAgentEngine: ObservableObject {
         handle = created
         if let created {
             registerHostTools(on: created)
+        } else {
+            let detail = kimi_agent_last_error().map { String(cString: $0) } ?? "unknown error"
+            appLog("kimi_agent_create failed: \(detail)", source: "agent")
+            DispatchQueue.main.async {
+                self.lastError = "Failed to initialize Kimi Harness: \(detail)"
+            }
         }
         return created
     }

@@ -76,6 +76,7 @@ char *kimi_agent_search_history(
     uint32_t limit
 );
 
+const char *kimi_agent_last_error(void);
 void kimi_agent_free_string(char *ptr);
 void kimi_agent_destroy(KimiAgentHandle *handle);
 

@@ -28,11 +28,14 @@ public final class PhononPlayer: @unchecked Sendable {
     private let engine = AVAudioEngine()
     private let node = AVAudioPlayerNode()
     private let format = AVAudioFormat(standardFormatWithSampleRate: Phonon.sampleRate, channels: 1)!
+    private let configureSession: Bool
+    private let stateLock = NSLock()
 
     public init(configureSession: Bool = true) throws {
+        self.configureSession = configureSession
         #if os(iOS)
         if configureSession {
-            try AVAudioSession.sharedInstance().setCategory(.playback)
+            try AVAudioSession.sharedInstance().setCategory(.playback, mode: .spokenAudio, options: [.mixWithOthers])
             try AVAudioSession.sharedInstance().setActive(true)
         }
         #endif
@@ -47,11 +50,33 @@ public final class PhononPlayer: @unchecked Sendable {
         engine.stop()
     }
 
+    /// Ensures the audio session and AVAudioEngine are running (iOS stops
+    /// AVAudioEngine on route changes, interruptions, or when another session
+    /// category update occurs, which would otherwise silently swallow buffers).
+    public func ensureRunning() {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        #if os(iOS)
+        if configureSession {
+            let session = AVAudioSession.sharedInstance()
+            try? session.setCategory(.playback, mode: .spokenAudio, options: [.mixWithOthers])
+            try? session.setActive(true)
+        }
+        #endif
+        if !engine.isRunning {
+            try? engine.start()
+        }
+        if !node.isPlaying {
+            node.play()
+        }
+    }
+
     /// Queue samples to play after whatever is already queued. Safe from any thread.
     public func enqueue(_ samples: [Float]) {
         guard !samples.isEmpty,
               let buf = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(samples.count))
         else { return }
+        ensureRunning()
         buf.frameLength = AVAudioFrameCount(samples.count)
         samples.withUnsafeBufferPointer { buf.floatChannelData![0].update(from: $0.baseAddress!, count: samples.count) }
         node.scheduleBuffer(buf)
@@ -69,7 +94,11 @@ public final class PhononPlayer: @unchecked Sendable {
     /// Drop everything queued and go quiet. Also cancel the playback task to stop generation;
     /// otherwise it can enqueue more audio. Playing again after this works as before.
     public func stop() {
-        node.stop()
-        node.play()
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if engine.isRunning {
+            node.stop()
+            node.play()
+        }
     }
 }

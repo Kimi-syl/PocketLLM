@@ -7,11 +7,36 @@
 //! or `MLXEngine` directly with zero HTTP overhead and real `cached_tokens`
 //! accounting.
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::path::Path;
 use std::ptr;
 use std::time::Instant;
+
+thread_local! {
+    static LAST_ERR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+fn set_last_error(msg: impl Into<String>) {
+    let clean = msg.into().replace('\0', " ");
+    LAST_ERR.with(|cell| {
+        *cell.borrow_mut() = CString::new(clean).unwrap_or_default();
+    });
+}
+
+fn clear_last_error() {
+    LAST_ERR.with(|cell| {
+        *cell.borrow_mut() = CString::default();
+    });
+}
+
+/// Returns the last error message recorded on this thread (e.g. when
+/// `kimi_agent_create` returns NULL). Borrowed until the next FFI call.
+#[no_mangle]
+pub extern "C" fn kimi_agent_last_error() -> *const c_char {
+    LAST_ERR.with(|cell| cell.borrow().as_ptr())
+}
 
 use kimi_core::prompt::{estimate_message_tokens, estimate_tokens};
 use kimi_core::{
@@ -435,7 +460,9 @@ pub unsafe extern "C" fn kimi_agent_create(
     free_fn: Option<KimiFreeFn>,
     event_fn: Option<KimiEventFn>,
 ) -> *mut KimiAgentHandle {
+    clear_last_error();
     let Some(workspace) = read_opt_str(workspace_path) else {
+        set_last_error("workspace_path is null or empty");
         return ptr::null_mut();
     };
     let data_dir = read_opt_str(data_dir_path).unwrap_or_else(|| format!("{workspace}/.kimi"));
@@ -452,8 +479,12 @@ pub unsafe extern "C" fn kimi_agent_create(
     cfg.harness.data_dir = data_dir;
     let route = cfg.routes[0].clone();
 
-    let Ok(mut harness) = Harness::from_config(cfg, Path::new(&workspace), None) else {
-        return ptr::null_mut();
+    let mut harness = match Harness::from_config(cfg, Path::new(&workspace), None) {
+        Ok(h) => h,
+        Err(e) => {
+            set_last_error(format!("Harness::from_config failed: {e}"));
+            return ptr::null_mut();
+        }
     };
     harness.set_local_backend(Some(Box::new(FfiBackend {
         route,
