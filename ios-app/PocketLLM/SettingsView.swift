@@ -60,7 +60,7 @@ struct SettingsView: View {
 
     private var qwen4Section: some View {
         Section {
-            Button("Apply Qwen4 8GB iPad Preset") {
+            Button("Apply PocketMoE M2 96k Preset") {
                 settings.applyQwen4iPadSafePreset()
             }
             .font(.callout.weight(.semibold))
@@ -69,6 +69,14 @@ struct SettingsView: View {
                     Text(choice.label).tag(choice.mb)
                 }
             }
+            VStack(alignment: .leading) {
+                Text("M2 CPU/GPU miss share: \(Int(settings.moeCacheCpuShare * 100))%")
+                Slider(value: $settings.moeCacheCpuShare, in: 0...0.5, step: 0.05)
+            }
+            Toggle("DFlash speculative decoding", isOn: $settings.enableDFlash)
+            if settings.enableDFlash {
+                Stepper("DFlash draft tokens: \(settings.draftMax)", value: $settings.draftMax, in: 1...8)
+            }
             Toggle("Lazy mmap (PLE on demand)", isOn: $settings.lazyMode)
             Toggle("Pin PLE table to CPU", isOn: $settings.pleOnCpu)
             Toggle("Load MTP head (+2B RAM)", isOn: $settings.loadMtp)
@@ -76,9 +84,9 @@ struct SettingsView: View {
                     value: $settings.autoCompactPct, in: 40...95, step: 5)
             Toggle("Silent audio keep-alive (opt-in)", isOn: $settings.keepAliveAudio)
         } header: {
-            Text("Qwen4 & Background")
+            Text("PocketMoE, Qwen4 & Background")
         } footer: {
-            Text("Lazy mmap + PLE on CPU keeps Qwen4's 11.5–20+ GB n-gram table on flash. Live Activities show status only — they do not prevent iPadOS suspension or Jetsam; silent audio keep-alive is opt-in and subject to thermal/RAM limits.")
+            Text("PocketMoE keeps routed experts in mmap host RAM with an adaptive GPU cache while 6 CPU threads (leaving 2 cores for Metal) compute cache misses in parallel. Place a companion dflash*.gguf beside the model (or in MTP/) to enable speculative decoding (3 draft tokens is optimal for 256-expert MoE). Live Activities show status only — silent audio keep-alive is opt-in.")
                 .font(.footnote)
         }
     }

@@ -1,12 +1,19 @@
 #import "LlamaBridge.h"
+#import <os/proc.h>
 #include "llama.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
+#ifdef POCKET_HAS_DFLASH
+#include "common.h"
+#include "speculative.h"
+#endif
 
 #include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 
 BOOL LlamaSupportsGpuOffload(void) {
@@ -118,6 +125,12 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
     llama_model *_model;
     llama_context *_ctx;
     mtmd_context *_vision;
+#ifdef POCKET_HAS_DFLASH
+    llama_model *_modelDft;
+    llama_context *_ctxDft;
+    common_speculative *_spec;
+    int32_t _draftMax;
+#endif
     NSInteger _lastVisionTokens;
     std::vector<llama_token> _lastTokens;
     int32_t _lastCachedTokens;
@@ -125,6 +138,12 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
     NSString *_modelArchitecture;
     BOOL _isQwen4;
     int32_t _activeMoeCacheMB;
+    float _activeMoeCpuShare;
+    int32_t _activeThreads;
+    BOOL _usingDFlash;
+    int32_t _lastDraftAccepted;
+    int32_t _lastDraftTotal;
+    float _lastAcceptLength;
     BOOL _activeLazyMode;
     BOOL _lastContextOverflow;
     std::atomic<bool> _stopGen;
@@ -182,6 +201,36 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
                                 moeCacheMB:(int32_t)moeCacheMB
                                    loadMtp:(BOOL)loadMtp
                                      error:(NSError **)error {
+    return [self initWithModelPath:path
+                       contextSize:contextSize
+                         batchSize:batchSize
+                           threads:threads
+                        nGpuLayers:nGpuLayers
+                       kvCacheType:kvCacheType
+                          lazyMode:lazyMode
+                          pleOnCpu:pleOnCpu
+                        moeCacheMB:moeCacheMB
+                  moeCacheCpuShare:0.30f
+                           loadMtp:loadMtp
+                        dflashPath:nil
+                          draftMax:3
+                             error:error];
+}
+
+- (nullable instancetype)initWithModelPath:(NSString *)path
+                               contextSize:(int32_t)contextSize
+                                 batchSize:(int32_t)batchSize
+                                   threads:(int)threads
+                                nGpuLayers:(int32_t)nGpuLayers
+                               kvCacheType:(int32_t)kvCacheType
+                                  lazyMode:(BOOL)lazyMode
+                                  pleOnCpu:(BOOL)pleOnCpu
+                                moeCacheMB:(int32_t)moeCacheMB
+                          moeCacheCpuShare:(float)moeCacheCpuShare
+                                   loadMtp:(BOOL)loadMtp
+                                dflashPath:(nullable NSString *)dflashPath
+                                  draftMax:(int32_t)draftMax
+                                     error:(NSError **)error {
     self = [super init];
     if (!self) return nil;
 
@@ -191,6 +240,11 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
             userInfo:@{NSLocalizedDescriptionKey: @"model path not representable in filesystem encoding"}];
         return nil;
     }
+
+    const BOOL gpuAvailable = llama_supports_gpu_offload() ? YES : NO;
+    const BOOL wantGpu = (gpuAvailable && nGpuLayers > 0) ? YES : NO;
+    const BOOL wantMoeCache = (wantGpu && moeCacheMB != 0) ? YES : NO;
+
     llama_model_params mparams = llama_model_default_params();
     // Always mmap (never mlock on 8 GB iPad). `LLAMA_LAZY_MODE_ON` reads
     // architecture-marked sparse tensors (like Qwen4's 11.5–20+ GB
@@ -201,17 +255,28 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
     mparams.load_mtp = loadMtp ? true : false;
     _activeLazyMode = lazyMode;
 
-    llama_model_tensor_buft_override pleOverrides[2] = {
-        { "per_layer_token_embd", ggml_backend_cpu_buffer_type() },
-        { nullptr, nullptr },
-    };
+    // Critical for llama_moe_cache on Apple M2 Metal:
+    // 1. Place routed MoE experts (`\.ffn_.*_exps\.`) in CPU host mmap memory
+    //    while keeping dense layers (DeltaNet, QSA, shared experts, routers,
+    //    output) on Metal GPU. Without this override, n_gpu_layers=999 tries to
+    //    allocate every expert on Metal and llama_moe_cache stays inactive.
+    // 2. Disable CPU extra buffer types (weight repacking) so llama_moe_cache
+    //    can read raw quantized expert rows directly into its Metal cache banks.
+    std::vector<llama_model_tensor_buft_override> overrides;
     if (pleOnCpu) {
-        mparams.tensor_buft_overrides = pleOverrides;
+        overrides.push_back({ "per_layer_token_embd", ggml_backend_cpu_buffer_type() });
+    }
+    if (wantMoeCache) {
+        overrides.push_back({ "\\.ffn_.*_exps\\.", ggml_backend_cpu_buffer_type() });
+        mparams.use_extra_bufts = false;
+    }
+    if (!overrides.empty()) {
+        overrides.push_back({ nullptr, nullptr });
+        mparams.tensor_buft_overrides = overrides.data();
     }
 
-    const BOOL gpuAvailable = llama_supports_gpu_offload() ? YES : NO;
     mparams.n_gpu_layers = gpuAvailable ? nGpuLayers : 0;
-    _usingGpu = (gpuAvailable && nGpuLayers > 0) ? YES : NO;
+    _usingGpu = wantGpu;
     _model = llama_model_load_from_file(cpath, mparams);
     if (_model == nullptr) {
         if (error) *error = [NSError errorWithDomain:@"PocketLLM" code:1
@@ -228,18 +293,68 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
     NSString *archLower = _modelArchitecture.lowercaseString;
     _isQwen4 = [archLower containsString:@"qwen4"];
 
+    // Auto-size MoE cache from live Jetsam headroom when moeCacheMB < 0.
+    int32_t resolvedMoeMB = 0;
+    if (wantMoeCache) {
+        if (moeCacheMB > 0) {
+            resolvedMoeMB = moeCacheMB;
+        } else {
+            const int64_t availMB = (int64_t)(os_proc_available_memory() / (1024ULL * 1024ULL));
+            const double ctxScale = std::max(0.1, (double)contextSize / 98304.0);
+            const double kvPlusIndexerAt96k = (kvCacheType == 2) ? 675.0 : ((kvCacheType == 1) ? 1215.0 : 2295.0);
+            const int64_t kvReserveMB = (int64_t)std::ceil(kvPlusIndexerAt96k * ctxScale);
+            const int64_t dflashReserveMB = (dflashPath.length > 0) ? 500 : 0;
+            const int64_t jetsamHeadroomMB = 768;
+            int64_t budget = availMB - kvReserveMB - dflashReserveMB - jetsamHeadroomMB;
+            budget = std::max<int64_t>(512, std::min<int64_t>(2048, (budget / 128) * 128));
+            resolvedMoeMB = (int32_t)budget;
+        }
+    }
+
+    // Apple M2 full-silicon utilization:
+    // `llama_moe_cache` overlaps CPU miss computation with the Metal GPU graph
+    // only when `n_threads + 2 <= hardware_concurrency()` (6 threads on 8-core M2),
+    // leaving 2 cores free for Metal command submission and NVMe page-ins.
+    const float clampedShare = (resolvedMoeMB > 0 && moeCacheCpuShare > 0.0f)
+        ? std::min(0.50f, std::max(0.0f, moeCacheCpuShare))
+        : 0.0f;
+    int effectiveThreads = std::max(1, threads);
+    const int hwThreads = (int)std::thread::hardware_concurrency();
+    if (clampedShare > 0.0f && hwThreads >= 4) {
+        effectiveThreads = std::min(effectiveThreads, hwThreads - 2);
+    }
+
+    const int32_t clampedDraftMax = std::max(1, std::min(15, draftMax));
+#ifdef POCKET_HAS_DFLASH
+    const BOOL wantDFlash = (dflashPath.length > 0 && clampedDraftMax > 0) ? YES : NO;
+#else
+    const BOOL wantDFlash = NO;
+    (void)dflashPath;
+    (void)clampedDraftMax;
+#endif
+
     llama_context_params cparams = llama_context_default_params();
     cparams.n_ctx = (uint32_t)contextSize;
     cparams.n_batch = (uint32_t)batchSize;
     cparams.n_ubatch = (uint32_t)batchSize;
-    cparams.n_threads = threads;
-    cparams.n_threads_batch = threads;
-    cparams.moe_cache_size = (moeCacheMB > 0) ? ((size_t)moeCacheMB * 1024ULL * 1024ULL) : 0;
-    _activeMoeCacheMB = moeCacheMB > 0 ? moeCacheMB : 0;
+    cparams.n_threads = effectiveThreads;
+    cparams.n_threads_batch = effectiveThreads;
+    cparams.n_rs_seq = wantDFlash ? (uint32_t)(clampedDraftMax + 1) : 4;
+    cparams.n_outputs_max = wantDFlash ? (uint32_t)(clampedDraftMax + 1) : 1;
+    cparams.n_outputs_max_per_seq = cparams.n_outputs_max;
+    cparams.moe_cache_size = (resolvedMoeMB > 0) ? ((size_t)resolvedMoeMB * 1024ULL * 1024ULL) : 0;
+    cparams.moe_cache_cpu_share = clampedShare;
+    _activeMoeCacheMB = resolvedMoeMB;
+    _activeMoeCpuShare = clampedShare;
+    _activeThreads = effectiveThreads;
+    _usingDFlash = NO;
+    _lastDraftAccepted = 0;
+    _lastDraftTotal = 0;
+    _lastAcceptLength = 1.0f;
 
     // Enable Flash Attention + quantized KV cache (required for V-cache quant).
-    // On Qwen4-35B-A3B at 50k context: F16 ≈ 1.02 GB, Q8_0 ≈ 512 MB, Q4_0 ≈ 256 MB.
-    // Saving ~512-768 MB directly frees RAM for the MoE expert cache on 8 GB iPad.
+    // On Qwen4-35B-A3B at 98,304 context: Q4_0 KV (~540 MiB) + indexer (~135 MiB)
+    // = ~675 MiB total, leaving comfortable RAM for the MoE cache + DFlash on 8 GB M2.
     cparams.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
     if (kvCacheType == 2) {
         cparams.type_k = GGML_TYPE_Q4_0;
@@ -263,7 +378,9 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
         cparams.type_k = GGML_TYPE_F16;
         cparams.type_v = GGML_TYPE_F16;
         cparams.moe_cache_size = 0;
+        cparams.moe_cache_cpu_share = 0.0f;
         _activeMoeCacheMB = 0;
+        _activeMoeCpuShare = 0.0f;
         _kvCacheLabel = @"F16";
         _ctx = llama_init_from_model(_model, cparams);
     }
@@ -274,12 +391,67 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
             userInfo:@{NSLocalizedDescriptionKey: @"failed to create context"}];
         return nil;
     }
+
+#ifdef POCKET_HAS_DFLASH
+    _modelDft = nullptr;
+    _ctxDft = nullptr;
+    _spec = nullptr;
+    _draftMax = clampedDraftMax;
+    if (wantDFlash && dflashPath.fileSystemRepresentation != NULL) {
+        const char *dpath = dflashPath.fileSystemRepresentation;
+        llama_model_params mpd = llama_model_default_params();
+        mpd.load_mode = LLAMA_LOAD_MODE_MMAP;
+        // Pin the ~411 MiB DFlash draft model on Metal GPU when GPU is active.
+        mpd.n_gpu_layers = _usingGpu ? 999 : 0;
+        _modelDft = llama_model_load_from_file(dpath, mpd);
+        if (_modelDft != nullptr) {
+            llama_context_params cpd = llama_context_default_params();
+            cpd.n_ctx = (uint32_t)contextSize;
+            cpd.n_batch = (uint32_t)batchSize;
+            cpd.n_ubatch = (uint32_t)batchSize;
+            cpd.n_threads = effectiveThreads;
+            cpd.n_threads_batch = effectiveThreads;
+            cpd.n_rs_seq = 0;
+            cpd.ctx_other = _ctx;
+            cpd.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_ENABLED;
+            cpd.type_k = GGML_TYPE_Q8_0;
+            cpd.type_v = GGML_TYPE_Q8_0;
+            _ctxDft = llama_init_from_model(_modelDft, cpd);
+            if (_ctxDft != nullptr) {
+                common_params_speculative sp;
+                sp.types = common_speculative_types_from_gguf(dpath);
+                if (sp.types.empty()) {
+                    sp.types = { COMMON_SPECULATIVE_TYPE_DRAFT_DFLASH };
+                }
+                sp.draft.n_max = _draftMax;
+                sp.draft.n_min = 0;
+                sp.draft.p_min = 0.0f;
+                sp.draft.backend_sampling = false;
+                sp.draft.ctx_tgt = _ctx;
+                sp.draft.ctx_dft = _ctxDft;
+                sp.draft.mparams.path = dpath;
+                _spec = common_speculative_init(sp, 1);
+            }
+            if (_spec != nullptr) {
+                _usingDFlash = YES;
+            } else {
+                bridgeLog(@"bridge: DFlash init failed — continuing without speculative decoding");
+                if (_ctxDft) { llama_free(_ctxDft); _ctxDft = nullptr; }
+                if (_modelDft) { llama_model_free(_modelDft); _modelDft = nullptr; }
+            }
+        } else {
+            bridgeLog(@"bridge: failed to load DFlash draft model — continuing without speculative decoding");
+        }
+    }
+#endif
+
     _lastTokens.clear();
     _lastCachedTokens = 0;
     _lastContextOverflow = NO;
-    bridgeLog([NSString stringWithFormat:@"bridge: context ready arch=%@ qwen4=%d ctx=%d kv=%@ lazy=%d ple_cpu=%d moe_cache_mb=%d mtp=%d",
-               _modelArchitecture, (int)_isQwen4, contextSize, _kvCacheLabel,
-               (int)_activeLazyMode, (int)pleOnCpu, _activeMoeCacheMB, (int)loadMtp]);
+    bridgeLog([NSString stringWithFormat:@"bridge: context ready arch=%@ qwen4=%d ctx=%d batch=%d threads=%d/%d kv=%@ lazy=%d ple_cpu=%d moe_cache_mb=%d moe_cpu_share=%.2f dflash=%d(max=%d) mtp=%d",
+               _modelArchitecture, (int)_isQwen4, contextSize, batchSize, effectiveThreads, hwThreads, _kvCacheLabel,
+               (int)_activeLazyMode, (int)pleOnCpu, _activeMoeCacheMB, _activeMoeCpuShare,
+               (int)_usingDFlash, (int)clampedDraftMax, (int)loadMtp]);
     return self;
 }
 
@@ -288,6 +460,11 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
     if (_ctx) {
         llama_memory_clear(llama_get_memory(_ctx), true);
     }
+#ifdef POCKET_HAS_DFLASH
+    if (_ctxDft) {
+        llama_memory_clear(llama_get_memory(_ctxDft), true);
+    }
+#endif
     _lastTokens.clear();
     _lastCachedTokens = 0;
     _lastContextOverflow = NO;
@@ -299,11 +476,22 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
 - (NSString *)modelArchitecture { return _modelArchitecture ?: @"unknown"; }
 - (BOOL)isQwen4 { return _isQwen4; }
 - (int32_t)activeMoeCacheMB { return _activeMoeCacheMB; }
+- (float)activeMoeCpuShare { return _activeMoeCpuShare; }
+- (int32_t)activeThreads { return _activeThreads; }
+- (BOOL)usingDFlash { return _usingDFlash; }
+- (int32_t)lastDraftAccepted { return _lastDraftAccepted; }
+- (int32_t)lastDraftTotal { return _lastDraftTotal; }
+- (float)lastAcceptLength { return _lastAcceptLength; }
 - (BOOL)activeLazyMode { return _activeLazyMode; }
 - (BOOL)lastContextOverflow { return _lastContextOverflow; }
 
 - (void)dealloc {
     if (_vision) mtmd_free(_vision);
+#ifdef POCKET_HAS_DFLASH
+    if (_spec) common_speculative_free(_spec);
+    if (_ctxDft) llama_free(_ctxDft);
+    if (_modelDft) llama_model_free(_modelDft);
+#endif
     if (_ctx) llama_free(_ctx);
     if (_model) llama_model_free(_model);
 }
@@ -445,6 +633,11 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
     // make the image batch fail to evaluate.
     bridgeLog([NSString stringWithFormat:@"bridge: tokenized chunks=%zu, eval starting", mtmd_input_chunks_size(chunks)]);
     llama_memory_clear(llama_get_memory(_ctx), true);
+#ifdef POCKET_HAS_DFLASH
+    if (_ctxDft) {
+        llama_memory_clear(llama_get_memory(_ctxDft), true);
+    }
+#endif
     _lastTokens.clear();
     _lastCachedTokens = 0;
 
@@ -565,6 +758,9 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
         // append-only epoch layout so unchanged system prompt + checkpoint +
         // prior tool turns skip prefill completely.
         llama_memory_t mem = llama_get_memory(self->_ctx);
+#ifdef POCKET_HAS_DFLASH
+        llama_memory_t memDft = self->_ctxDft ? llama_get_memory(self->_ctxDft) : nullptr;
+#endif
         size_t common = 0;
         const size_t maxCommon = std::min(self->_lastTokens.size(), tokens.size());
         while (common < maxCommon && self->_lastTokens[common] == tokens[common]) {
@@ -575,16 +771,31 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
             common--;
         }
         if (common > 0) {
-            if (!llama_memory_seq_rm(mem, 0, (llama_pos)common, -1)) {
+            bool rolled = llama_memory_seq_rm(mem, 0, (llama_pos)common, -1);
+#ifdef POCKET_HAS_DFLASH
+            if (rolled && memDft != nullptr) {
+                rolled = llama_memory_seq_rm(memDft, 0, (llama_pos)common, -1);
+            }
+#endif
+            if (!rolled) {
                 // Recurrent/hybrid layers (e.g. Gated DeltaNet) may reject
                 // partial mid-sequence rollback; fall back cleanly to full eval.
                 llama_memory_clear(mem, true);
+#ifdef POCKET_HAS_DFLASH
+                if (memDft != nullptr) llama_memory_clear(memDft, true);
+#endif
                 common = 0;
             }
         } else {
             llama_memory_clear(mem, true);
+#ifdef POCKET_HAS_DFLASH
+            if (memDft != nullptr) llama_memory_clear(memDft, true);
+#endif
         }
         self->_lastCachedTokens = (int32_t)common;
+        self->_lastDraftAccepted = 0;
+        self->_lastDraftTotal = 0;
+        self->_lastAcceptLength = 1.0f;
 
         llama_sampler *sampler = llama_sampler_chain_init(llama_sampler_chain_default_params());
         if (temperature <= 0.0f) {
@@ -599,14 +810,46 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
         // Chunked prompt eval starting at `common` (only the uncached suffix!).
         const int nBatch = (int)llama_n_batch(self->_ctx);
         bool promptOk = nPrompt > 0;
+#ifdef POCKET_HAS_DFLASH
+        bool specActive = (self->_spec != nullptr && self->_ctxDft != nullptr);
+        std::unique_ptr<common_batch> cbatch;
+        if (specActive) {
+            cbatch = std::make_unique<common_batch>(self->_ctx);
+        }
+        auto evalSpecBatch = [&](const llama_token *ids, int count, llama_pos startPos, bool allLogits) -> bool {
+            cbatch->clear();
+            for (int k = 0; k < count; ++k) {
+                cbatch->add(ids[k], startPos + k, 0, allLogits || k == count - 1);
+            }
+            if (llama_process(self->_ctx, LLAMA_PROCESS_TYPE_DECODE, cbatch->get()) != 0) {
+                return false;
+            }
+            if (!common_speculative_process(self->_spec, *cbatch)) {
+                return false;
+            }
+            return true;
+        };
+#endif
+
         for (int i = (int)common; promptOk && i < nPrompt; i += nBatch) {
             const int chunk = std::min(nBatch, nPrompt - i);
+#ifdef POCKET_HAS_DFLASH
+            if (specActive) {
+                if (!evalSpecBatch(tokens.data() + i, chunk, (llama_pos)i, false)) {
+                    promptOk = false;
+                }
+                continue;
+            }
+#endif
             if (llama_decode(self->_ctx, llama_batch_get_one(tokens.data() + i, chunk)) != 0) {
                 promptOk = false;
             }
         }
         if (!promptOk) {
             llama_memory_clear(mem, true);
+#ifdef POCKET_HAS_DFLASH
+            if (memDft != nullptr) llama_memory_clear(memDft, true);
+#endif
             self->_lastTokens.clear();
             self->_lastCachedTokens = 0;
             llama_sampler_free(sampler);
@@ -621,13 +864,7 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
         const int HARD_CAP = 2048;
         int effectiveMax = maxTokens < 0 ? 0 : (maxTokens > HARD_CAP ? HARD_CAP : maxTokens);
 
-        for (int i = 0; i < effectiveMax && nPrompt + nGenerated < nCtx; i++) {
-            if (self->_stopGen.load()) { cancelled = true; break; }
-
-            llama_token tok = llama_sampler_sample(sampler, self->_ctx, -1);
-            if (llama_vocab_is_eog(vocab, tok)) break;
-            llama_sampler_accept(sampler, tok);
-
+        auto emitPiece = [&](llama_token tok) {
             std::vector<char> pieceBuf(64);
             int nPiece = llama_token_to_piece(vocab, tok, pieceBuf.data(), (int)pieceBuf.size(), 0, true);
             if (nPiece > (int)pieceBuf.size()) {
@@ -646,14 +883,149 @@ static void llamaLogBridge(enum ggml_log_level level, const char *text, void *us
                     offset += seq;
                 }
                 pending.erase(0, offset);
-                if (self->_stopGen.load()) { cancelled = true; nGenerated++; break; }
             }
+        };
 
-            nGenerated++;
-            if (self->_stopGen.load()) { cancelled = true; break; }
-            llama_batch batch = llama_batch_get_one(&tok, 1);
-            if (llama_decode(self->_ctx, batch) != 0) break;
-            self->_lastTokens.push_back(tok);
+#ifdef POCKET_HAS_DFLASH
+        if (specActive && effectiveMax > 0 && nPrompt < nCtx) {
+            common_speculative_begin(self->_spec, 0, self->_lastTokens);
+            llama_pos curPos = (llama_pos)nPrompt;
+            int draftAcceptedTotal = 0;
+            int draftProposedTotal = 0;
+            int targetPasses = 0;
+
+            llama_token idLast = llama_sampler_sample(sampler, self->_ctx, -1);
+            if (!llama_vocab_is_eog(vocab, idLast)) {
+                llama_sampler_accept(sampler, idLast);
+                emitPiece(idLast);
+                nGenerated++;
+                self->_lastTokens.push_back(idLast);
+
+                bool hitEog = false;
+                while (nGenerated < effectiveMax && curPos + 1 < nCtx && !hitEog) {
+                    if (self->_stopGen.load()) { cancelled = true; break; }
+
+                    const int room = std::min(effectiveMax - nGenerated, (int)(nCtx - curPos - 1));
+                    const int nCanDraft = std::min(self->_draftMax, std::max(0, room - 1));
+                    llama_tokens drafted;
+                    if (nCanDraft > 0) {
+                        auto &dp = common_speculative_get_draft_params(self->_spec, 0);
+                        dp.drafting = true;
+                        dp.n_max = nCanDraft;
+                        dp.pos0 = curPos;
+                        dp.id_last = idLast;
+                        dp.prompt = &self->_lastTokens;
+                        dp.result = &drafted;
+                        dp.result_q = nullptr;
+                        dp.temp = temperature > 0.0f ? temperature : 0.0f;
+                        dp.seed = LLAMA_DEFAULT_SEED;
+                        common_speculative_draft(self->_spec);
+                        if (!llama_memory_seq_rm(memDft, 0, curPos, -1)) {
+                            bridgeLog(@"bridge: DFlash noise-block rollback failed; ending turn cleanly");
+                            break;
+                        }
+                        if ((int)drafted.size() > nCanDraft) {
+                            drafted.resize((size_t)nCanDraft);
+                        }
+                    }
+
+                    std::vector<llama_token> verify;
+                    verify.reserve(1 + drafted.size());
+                    verify.push_back(idLast);
+                    for (llama_token dt : drafted) verify.push_back(dt);
+
+                    draftProposedTotal += (int)drafted.size();
+                    if (!evalSpecBatch(verify.data(), (int)verify.size(), curPos, true)) {
+                        break;
+                    }
+                    targetPasses++;
+
+                    int accepted = 0;
+                    llama_token nextTok = 0;
+                    bool verifiedAll = true;
+                    for (int j = 0; j < (int)drafted.size(); ++j) {
+                        llama_token pred = llama_sampler_sample(sampler, self->_ctx, j);
+                        if (pred == drafted[j]) {
+                            llama_sampler_accept(sampler, pred);
+                            accepted++;
+                        } else {
+                            llama_sampler_accept(sampler, pred);
+                            nextTok = pred;
+                            verifiedAll = false;
+                            break;
+                        }
+                    }
+                    if (verifiedAll) {
+                        nextTok = llama_sampler_sample(sampler, self->_ctx, (int)drafted.size());
+                        llama_sampler_accept(sampler, nextTok);
+                    }
+
+                    // Roll back rejected suffix in both target (via n_rs_seq) and draft caches.
+                    const llama_pos keepEnd = curPos + 1 + accepted;
+                    if (accepted < (int)drafted.size()) {
+                        if (!llama_memory_seq_rm(mem, 0, keepEnd, -1) ||
+                            !llama_memory_seq_rm(memDft, 0, keepEnd, -1)) {
+                            // Clear both so the next turn starts clean instead of misaligned.
+                            llama_memory_clear(mem, true);
+                            llama_memory_clear(memDft, true);
+                            self->_lastTokens.clear();
+                            break;
+                        }
+                    }
+                    common_speculative_accept(self->_spec, 0, (uint16_t)accepted);
+                    draftAcceptedTotal += accepted;
+                    curPos = keepEnd;
+
+                    for (int j = 0; j < accepted; ++j) {
+                        if (llama_vocab_is_eog(vocab, drafted[j])) {
+                            hitEog = true;
+                            break;
+                        }
+                        emitPiece(drafted[j]);
+                        nGenerated++;
+                        self->_lastTokens.push_back(drafted[j]);
+                        if (self->_stopGen.load()) { cancelled = true; break; }
+                    }
+                    if (hitEog || cancelled) break;
+
+                    if (llama_vocab_is_eog(vocab, nextTok)) {
+                        hitEog = true;
+                        break;
+                    }
+                    emitPiece(nextTok);
+                    nGenerated++;
+                    self->_lastTokens.push_back(nextTok);
+                    idLast = nextTok;
+                }
+
+                // Flush the final emitted token into KV/draft caches so the next turn's
+                // longest-common-prefix match aligns with `self->_lastTokens`.
+                if (!cancelled && !hitEog && curPos < nCtx && !self->_lastTokens.empty()) {
+                    if (!evalSpecBatch(&idLast, 1, curPos, false)) {
+                        self->_lastTokens.pop_back();
+                    }
+                }
+            }
+            self->_lastDraftAccepted = draftAcceptedTotal;
+            self->_lastDraftTotal = draftProposedTotal;
+            self->_lastAcceptLength = targetPasses > 0 ? ((float)nGenerated / (float)targetPasses) : 1.0f;
+        } else
+#endif
+        {
+            for (int i = 0; i < effectiveMax && nPrompt + nGenerated < nCtx; i++) {
+                if (self->_stopGen.load()) { cancelled = true; break; }
+
+                llama_token tok = llama_sampler_sample(sampler, self->_ctx, -1);
+                if (llama_vocab_is_eog(vocab, tok)) break;
+                llama_sampler_accept(sampler, tok);
+
+                emitPiece(tok);
+                nGenerated++;
+                if (self->_stopGen.load()) { cancelled = true; break; }
+                llama_batch batch = llama_batch_get_one(&tok, 1);
+                if (llama_decode(self->_ctx, batch) != 0) break;
+                self->_lastTokens.push_back(tok);
+            }
         }
 
         if (!pending.empty() && !cancelled) {

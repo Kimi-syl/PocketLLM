@@ -113,6 +113,7 @@ targets:
         # runner from trying.
         EXCLUDED_ARCHS[sdk=iphonesimulator*]: x86_64
         SWIFT_OBJC_BRIDGING_HEADER: PocketLLM/bridging.h
+        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) POCKET_HAS_DFLASH=1"
         # PhononCore contributes its own include (module.modulemap + ptts.h) and
         # lib directory; the llama/sd paths stay first because those headers are
         # on the hot path for every native bridge file.

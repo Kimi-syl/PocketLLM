@@ -39,7 +39,7 @@ struct KimiAgentView: View {
                 }
 
                 Section("Cache & Context") {
-                    Button("Apply Qwen4 8GB iPad Preset") {
+                    Button("Apply PocketMoE M2 96k Preset") {
                         settings.applyQwen4iPadSafePreset()
                     }
                     .font(.footnote.weight(.semibold))
@@ -58,11 +58,20 @@ struct KimiAgentView: View {
                             Text(choice.label).tag(choice.mb)
                         }
                     }
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("CPU/GPU Miss Share: \(Int(settings.moeCacheCpuShare * 100))%")
+                            .font(.caption)
+                        Slider(value: $settings.moeCacheCpuShare, in: 0...0.5, step: 0.05)
+                    }
+                    Toggle("DFlash Speculative", isOn: $settings.enableDFlash)
+                    if settings.enableDFlash {
+                        Stepper("Draft tokens: \(settings.draftMax)", value: $settings.draftMax, in: 1...8)
+                    }
                     Toggle("Lazy mmap (PLE on demand)", isOn: $settings.lazyMode)
                     Toggle("Keep PLE table on CPU", isOn: $settings.pleOnCpu)
                     Toggle("Load MTP head (+2B RAM)", isOn: $settings.loadMtp)
                     Stepper("Auto-compact: \(settings.autoCompactPct)%", value: $settings.autoCompactPct, in: 40...95, step: 5)
-                    Text("KV, lazy mmap & MoE cache apply next time you load a model in Chat.")
+                    Text("KV, lazy mmap, DFlash & PocketMoE cache apply next time you load a model in Chat.")
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -148,6 +157,8 @@ struct KimiAgentView: View {
             metricTile("Context", "\(est) / \(limit)")
             metricTile("Free RAM", "\(agent.availableMemoryMB) MB")
             metricTile("Speed", String(format: "%.1f tok/s", local.lastTokensPerSecond))
+            metricTile("MoE / CPU", local.activeMoeCacheMB > 0 ? "\(local.activeMoeCacheMB)M · \(Int(local.activeMoeCpuShare * 100))%" : "off")
+            metricTile("DFlash", local.usingDFlash ? String(format: "ON (%.2f×)", local.lastDraftAcceptLen) : "off")
             metricTile("Live Act.", bg.liveActivityActive ? "ON" : "idle")
             metricTile("BG Task", bg.backgroundTaskActive ? (bg.keepAliveAudioActive ? "Task+Audio" : "Task") : "idle")
         }

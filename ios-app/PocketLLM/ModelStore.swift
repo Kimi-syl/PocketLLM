@@ -452,7 +452,8 @@ final class ModelStore: ObservableObject {
                 let parent = url.deletingLastPathComponent().standardizedFileURL.path
                 guard !bundleFolders.contains(parent) else { continue }
                 let lower = url.lastPathComponent.lowercased()
-                if lower.contains("mmproj") || lower.contains("projector") { continue }
+                if lower.contains("mmproj") || lower.contains("projector")
+                    || lower.contains("dflash") || lower.contains("dspark") { continue }
                 ggufEntries.append((url, Int64(values?.fileSize ?? 0)))
             }
         }

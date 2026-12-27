@@ -6,6 +6,7 @@ on:
   push:
     branches: [main]
     paths:
+      - "engine/**"
       - "ios-app/**"
       - "kimi-harness/**"
       - "core/**"
@@ -13,6 +14,7 @@ on:
       - ".github/workflows/ios.yml"
   pull_request:
     paths:
+      - "engine/**"
       - "ios-app/**"
       - "kimi-harness/**"
       - "core/**"
@@ -146,7 +148,7 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-gradle-
 
-      # llama.cpp source plus both CMake trees.
+      # llama.cpp source plus both CMake trees (keyed on PocketMoE engine patches too).
       - name: Restore llama.cpp source and cmake builds
         uses: actions/cache/restore@v4
         with:
@@ -154,9 +156,10 @@ jobs:
             ci-llama
             build-ios-sim
             build-ios-dev
-          key: ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-xcode${{ hashFiles('.github/workflows/ios.yml') }}
+          key: ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-pocketmoe-${{ hashFiles('.github/workflows/ios.yml', 'engine/prepare.py', 'engine/residency.hpp', 'engine/cpu-decode.inc') }}
           restore-keys: |
-            ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-xcode${{ hashFiles('.github/workflows/ios.yml') }}
+            ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-pocketmoe-
+            ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-xcode
 
       # Gradle: dependency cache, wrapper, and the Kotlin/Native toolchain that
       # konan downloads. The restore-key fallback (no trailing hash) keeps the
@@ -257,33 +260,30 @@ jobs:
           # already provides it, so this only runs on a miss.
           test -d ci-llama/.git || git clone --filter=blob:none https://github.com/ggml-org/llama.cpp ci-llama
           git -C ci-llama fetch --depth 1 origin "$LLAMA_COMMIT" || true
-          git -C ci-llama checkout "$LLAMA_COMMIT" 2>/dev/null || git -C ci-llama checkout -f FETCH_HEAD
+          git -C ci-llama checkout -f "$LLAMA_COMMIT" 2>/dev/null || git -C ci-llama checkout -f FETCH_HEAD
+          # Apply PocketMoE hooks (working-set-adaptive MoE cache residency +
+          # single/small-batch tiled MoE CPU decode + disabled cold-start warmup).
+          python3 engine/prepare.py ci-llama
           cmake -S ci-llama -B build-ios-dev \
             -DCMAKE_SYSTEM_NAME=iOS -DCMAKE_OSX_SYSROOT=iphoneos \
             -DCMAKE_OSX_ARCHITECTURES="arm64" -DCMAKE_OSX_DEPLOYMENT_TARGET=17.0 \
             -DCMAKE_BUILD_TYPE=Release -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
             -DBUILD_SHARED_LIBS=OFF -DLLAMA_BUILD_EXAMPLES=OFF -DLLAMA_BUILD_TESTS=OFF \
-            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DGGML_OPENMP=OFF \
+            -DLLAMA_BUILD_SERVER=OFF -DLLAMA_BUILD_TOOLS=OFF -DLLAMA_BUILD_COMMON=ON \
+            -DLLAMA_OPENSSL=OFF -DGGML_OPENMP=OFF \
             -DGGML_METAL=ON -DGGML_METAL_EMBED_LIBRARY=ON -DLLAMA_CURL=OFF -DLLAMA_BUILD_MTMD=ON -DMTMD_VIDEO=OFF
-          cmake --build build-ios-dev --target llama ggml ggml-base ggml-cpu ggml-metal mtmd -j3
+          cmake --build build-ios-dev --target llama llama-common llama-common-base ggml ggml-base ggml-cpu ggml-metal mtmd -j3
 
           mkdir -p ios-app/llama-libs-device
           libtool -static -o ios-app/llama-libs-device/libpocketllm_ios.a $(find build-ios-dev -name "*.a" | sort)
 
           # Headers come from the same source tree as the archive, and are
-          # shared with the app target through HEADER_SEARCH_PATHS. They used
-          # to be copied inside the simulator step; with that step gone this is
-          # the only copy, so removing it would leave the app with no llama.h.
-          # The mkdir used to live in the simulator step alongside these copies;
-          # dropping that step dropped it too, and set -e turned the missing
-          # destination into a failed build rather than a silent skip.
+          # shared with the app target through HEADER_SEARCH_PATHS.
           mkdir -p ios-app/llama-headers ios-app/llama-libs-device
-          cp ci-llama/include/llama.h ios-app/llama-headers/
+          cp ci-llama/include/*.h ios-app/llama-headers/
           cp ci-llama/ggml/include/*.h ios-app/llama-headers/
-          # mtmd lives in tools/, not include/, and had no copy of its own -- the
-          # simulator step used to carry it behind `|| true`, which would have
-          # hidden its absence. No `|| true` here: a missing mtmd.h must fail the
-          # build rather than surface as `file not found` inside LlamaBridge.mm.
+          cp ci-llama/common/common.h ci-llama/common/speculative.h ios-app/llama-headers/
+          # mtmd lives in tools/, not include/; no `|| true` so missing headers fail fast.
           cp ci-llama/tools/mtmd/*.h ios-app/llama-headers/
           find build-ios-dev -name "ggml-version.h" -exec cp {} ios-app/llama-headers/ \; || true
 
@@ -481,7 +481,7 @@ jobs:
             ci-llama
             build-ios-sim
             build-ios-dev
-          key: ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-xcode${{ hashFiles('.github/workflows/ios.yml') }}
+          key: ${{ runner.os }}-llama-${{ env.LLAMA_COMMIT }}-pocketmoe-${{ hashFiles('.github/workflows/ios.yml', 'engine/prepare.py', 'engine/residency.hpp', 'engine/cpu-decode.inc') }}
 
       - name: Save Gradle and Kotlin/Native
         if: always()
