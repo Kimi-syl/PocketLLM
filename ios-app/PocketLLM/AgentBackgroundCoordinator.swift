@@ -433,7 +433,7 @@ final class AgentBackgroundCoordinator: ObservableObject {
             cachedTokens: cachedTokens,
             tokPerSec: tokPerSec,
             freeMemoryMB: freeMemoryMB,
-            summary: summary
+            stepSummary: summary
         )
         Task {
             await activity.end(
