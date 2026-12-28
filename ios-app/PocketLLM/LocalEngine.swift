@@ -147,8 +147,9 @@ final class LocalEngine: ObservableObject {
         let header = GGUFHeader.read(url)
         let dflashURL = settings.enableDFlash ? Self.companionDFlash(for: url) : nil
         #if POCKETMOE_STANDALONE
-        if PocketMoEEngine.requested, header?.architecture == "qwen4exp",
-           Self.companionMmproj(for: url) == nil {
+        let compactOnly = ModelStore.qwen4Continuation(for: url).map { $0.pathExtension != "gguf" } ?? false
+        if compactOnly || (PocketMoEEngine.requested && header?.architecture == "qwen4exp" &&
+           Self.companionMmproj(for: url) == nil) {
             context = nil
             do {
                 let adaptive = !UserDefaults.standard.bool(forKey: "settings.fixedPocketDraft")

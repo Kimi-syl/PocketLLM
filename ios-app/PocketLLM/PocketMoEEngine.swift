@@ -41,8 +41,11 @@ final class PocketMoEEngine {
             throw NSError(domain: "PocketMoE", code: 2,
                           userInfo: [NSLocalizedDescriptionKey: "Select Qwen4 GGUF shard 1 of 2."])
         }
-        let second = url.deletingLastPathComponent()
-            .appendingPathComponent(filename.replacingOccurrences(of: "-00001-of-", with: "-00002-of-"))
+        guard let second = ModelStore.qwen4Continuation(for: url) else {
+            throw NSError(domain: "PocketMoE", code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Missing or incomplete Qwen4 shard 2. Place the GGUF or compact PLE file beside shard 1."])
+        }
+        appLog("Qwen4 continuation \(second.lastPathComponent)", source: "PocketMoE")
         let packed = url.deletingPathExtension().appendingPathExtension("pmoe")
         let file = FileManager.default.fileExists(atPath: packed.path) ? packed : url
         let state = try FileManager.default.url(for: .applicationSupportDirectory,

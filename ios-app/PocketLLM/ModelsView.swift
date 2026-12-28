@@ -146,6 +146,8 @@ struct ModelsView: View {
 
     private var recommendedQwen4Section: some View {
         let installedURL = store.optimisedQwen4URL
+        let continuation = installedURL.flatMap { ModelStore.qwen4Continuation(for: $0) }
+        let compact = continuation.map { $0.pathExtension != "gguf" } ?? false
         let hasDFlash = store.isOptimisedQwen4DFlashInstalled
         let active = store.optimisedQwen4Downloads
         let isDownloading = !active.isEmpty
@@ -157,7 +159,9 @@ struct ModelsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Qwen4-35B-A3B · Optimised")
                             .font(.headline)
-                        Text("UD-IQ1_M (2 shards · ~20.8 GB) + DFlash2 Q8_0 (411 MB)")
+                        Text(compact
+                             ? "PocketMoE text only · \(continuation?.pathExtension == "ple3" ? "19.79" : "17.23") GB · Reduced precision may change answers"
+                             : "UD-IQ1_M (2 shards · 22.35 GB) + optional DFlash2 Q8_0 (431 MB)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -169,7 +173,7 @@ struct ModelsView: View {
                     }
                 }
 
-                Toggle("Include DFlash2 speculative drafter (+411 MB)", isOn: $includeDFlash)
+                Toggle("Include DFlash2 speculative drafter (+431 MB)", isOn: $includeDFlash)
                     .font(.caption)
 
                 if isDownloading {

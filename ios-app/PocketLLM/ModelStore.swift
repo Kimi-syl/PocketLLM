@@ -132,13 +132,30 @@ final class ModelStore: ObservableObject {
         static let dflashQ4 = "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"
     }
 
-    /// URL of the installed optimised Qwen4 shard 1 if both shards are present on disk.
+    /// Always prefer original weights when both formats are installed.
+    static func qwen4Continuation(for first: URL) -> URL? {
+        let name = first.lastPathComponent
+        guard name.hasSuffix("-00001-of-00002.gguf") else { return nil }
+        let original = first.deletingLastPathComponent()
+            .appendingPathComponent(name.replacingOccurrences(of: "-00001-of-", with: "-00002-of-"))
+        if FileManager.default.fileExists(atPath: original.path) { return original }
+        #if POCKETMOE_STANDALONE
+        for (ext, size) in [("ple3", 8_960_200_768), ("ple", 6_400_143_424)] {
+            let file = original.deletingPathExtension().appendingPathExtension(ext)
+            if let attrs = try? file.resourceValues(forKeys: [.fileSizeKey]), attrs.fileSize == size {
+                return file
+            }
+        }
+        #endif
+        return nil
+    }
+
+    /// URL of the installed optimised Qwen4 shard 1 if both parts are present on disk.
     var optimisedQwen4URL: URL? {
         let folder = root.appendingPathComponent(Self.repoFolderName(Qwen4Optimised.repoId), isDirectory: true)
         let s1 = folder.appendingPathComponent(Qwen4Optimised.shard1)
-        let s2 = folder.appendingPathComponent(Qwen4Optimised.shard2)
         let fm = FileManager.default
-        guard fm.fileExists(atPath: s1.path), fm.fileExists(atPath: s2.path) else { return nil }
+        guard fm.fileExists(atPath: s1.path), Self.qwen4Continuation(for: s1) != nil else { return nil }
         return s1
     }
 
@@ -160,7 +177,11 @@ final class ModelStore: ObservableObject {
     func downloadOptimisedQwen4(includeDFlash: Bool = true, useLightDraft: Bool = false) {
         let folder = root.appendingPathComponent(Self.repoFolderName(Qwen4Optimised.repoId), isDirectory: true)
         let fm = FileManager.default
-        var desired = [Qwen4Optimised.shard1, Qwen4Optimised.shard2]
+        var desired = [Qwen4Optimised.shard1]
+        let continuation = Self.qwen4Continuation(for: folder.appendingPathComponent(Qwen4Optimised.shard1))
+        if continuation == nil || continuation?.pathExtension == "gguf" {
+            desired.append(Qwen4Optimised.shard2)
+        }
         if includeDFlash {
             desired.append(useLightDraft ? Qwen4Optimised.dflashQ4 : Qwen4Optimised.dflashQ8)
         }
@@ -528,7 +549,12 @@ final class ModelStore: ObservableObject {
             if let shard = GGUFHeader.parseSplitShard(name: item.url.lastPathComponent) {
                 guard shard.index == 1 else { continue }
                 let key = item.url.deletingLastPathComponent().path + "/" + shard.prefix + "|\(shard.total)"
-                found.append(InstalledModel(url: item.url, kind: .gguf, size: splitTotals[key] ?? item.size))
+                var bytes = splitTotals[key] ?? item.size
+                if let continuation = Self.qwen4Continuation(for: item.url), continuation.pathExtension != "gguf",
+                   let attrs = try? continuation.resourceValues(forKeys: [.fileSizeKey]) {
+                    bytes += Int64(attrs.fileSize ?? 0)
+                }
+                found.append(InstalledModel(url: item.url, kind: .gguf, size: bytes))
             } else {
                 found.append(InstalledModel(url: item.url, kind: .gguf, size: item.size))
             }
