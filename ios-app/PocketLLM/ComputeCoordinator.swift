@@ -31,6 +31,7 @@ final class ComputeCoordinator {
         case llama
         case mlx
         case vlm
+        case voiceClone
     }
 
     private let lock = NSLock()

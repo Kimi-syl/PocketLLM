@@ -33,6 +33,12 @@ packages:
   swift-transformers:
     url: https://github.com/huggingface/swift-transformers
     from: 1.0.0
+  # On-device MLX voice cloning & TTS (Pocket-TTS 229 MB + Qwen3-TTS 0.6B).
+  # Pinned to v0.1.7 which targets swift-tools 6.2 and mlx-swift 0.32.x,
+  # matching mlx-swift-lm 3.32.3 without dependency conflicts.
+  mlx-audio-swift:
+    url: https://github.com/Blaizzy/mlx-audio-swift
+    exactVersion: 0.1.7
 targets:
   PocketLLM:
     type: application
@@ -79,6 +85,10 @@ targets:
         product: Tokenizers
       - package: swift-transformers
         product: Hub
+      - package: mlx-audio-swift
+        product: MLXAudioCore
+      - package: mlx-audio-swift
+        product: MLXAudioTTS
     info:
       path: PocketLLM/Info.plist
       # xcodegen REGENERATES this plist on every run, so keys belong here;
@@ -93,6 +103,7 @@ targets:
         NSAppTransportSecurity:
           NSAllowsArbitraryLoads: true
         NSLocalNetworkUsageDescription: "PocketLLM hosts an optional local OpenAI-compatible HTTP API so apps on your Wi-Fi network can access your on-device models."
+        NSMicrophoneUsageDescription: "PocketLLM records a short voice sample on your device so the local voice-cloning engine can synthesize speech in that voice."
         LSRequiresIPhoneOS: true
         NSSupportsLiveActivities: true
         NSSupportsLiveActivitiesFrequentUpdates: true

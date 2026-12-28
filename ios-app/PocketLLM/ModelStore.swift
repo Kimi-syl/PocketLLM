@@ -164,9 +164,20 @@ final class ModelStore: ObservableObject {
         /// public `Kimi-syl/PocketMoE` GitHub Release in <2 GB streamed parts.
         static let releaseBase = "https://github.com/Kimi-syl/PocketMoE/releases/download/qwen4-ud-iq1m-v1"
         static let pmoePartCount = 6
+        static let pmoePartSizes: [Int64] = [
+            1_850_000_000, 1_850_000_000, 1_850_000_000,
+            1_850_000_000, 1_850_000_000, 1_576_485_760,
+        ]
+        static let pmoeMaxPartBytes: Int64 = 1_850_000_000
         static let pmoeBytes: Int64 = 10_826_485_760
         static let ple1PartCount = 2
+        static let ple1PartSizes: [Int64] = [
+            1_500_000_000, 1_380_064_576,
+        ]
+        static let ple1MaxPartBytes: Int64 = 1_500_000_000
         static let ple1Bytes: Int64 = 2_880_064_576
+        static let dflashQ4ApproxBytes: Int64 = 452_000_000
+        static let dflashQ8ApproxBytes: Int64 = 950_000_000
     }
 
     /// Always prefer original weights when both formats are installed.
@@ -247,53 +258,161 @@ final class ModelStore: ObservableObject {
 
         #if POCKETMOE_STANDALONE
         if compactPLE1 && quant == .iq1M {
-            // Fast direct path: download pre-packed `.pmoe` (10.83 GB) and 1-bit `.ple1`
-            // (2.88 GB) in parallel straight from the `Kimi-syl/PocketMoE` GitHub Release —
-            // zero 11.52 GB shard-2 download and zero on-device conversion/packing wait.
-            let ple1Dest = folder.appendingPathComponent(Qwen4Optimised.shard2Ple1)
-            var queued = 0
-            if !hasShard1 {
-                let parts = (1...Qwen4Optimised.pmoePartCount).compactMap { i in
-                    URL(string: "\(Qwen4Optimised.releaseBase)/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.pmoe.part\(String(format: "%02d", i))")
-                }.map { URLRequest(url: $0) }
-                beginMultiPart(
-                    id: Self.downloadId(repoId: Qwen4Optimised.repoId, path: Qwen4Optimised.shard1Pmoe),
-                    label: "Qwen4 UD-IQ1_M Shard 1 (.pmoe · 10.83 GB)",
-                    requests: parts,
-                    destination: s1PmoePath,
-                    expectedBytes: Qwen4Optimised.pmoeBytes
-                )
-                queued += 1
+            guard optimisedQwen4Downloads.filter({ $0.failure == nil }).isEmpty else {
+                notice = "Qwen4 download is already in progress."
+                return
             }
+            // Stream pre-packed `.ple1` (2.88 GB) -> `.pmoe` (10.83 GB) -> optional
+            // DFlash STRICTLY SEQUENTIALLY, one part at a time, deleting each part
+            // immediately after appending so peak disk stays bounded to
+            // `remainingFinalBytes + oneSinglePart` (never `final + all parts`).
+            let ple1Dest = folder.appendingPathComponent(Qwen4Optimised.shard2Ple1)
+            FileDownloader.cleanupOrphanParts(for: ple1Dest)
+            FileDownloader.cleanupOrphanParts(for: s1PmoePath)
+
+            enum DirectStep {
+                case multiPart(
+                    id: String,
+                    label: String,
+                    requests: [URLRequest],
+                    destination: URL,
+                    partSizes: [Int64],
+                    expectedBytes: Int64
+                )
+                case singleHF(relPath: String)
+            }
+
+            var steps: [DirectStep] = []
+            var remainingFinalBytes: Int64 = 0
+            var maxSinglePartBytes: Int64 = 0
+
             if !hasCompactPLE && !fm.fileExists(atPath: s2Path.path) {
                 let parts = (1...Qwen4Optimised.ple1PartCount).compactMap { i in
                     URL(string: "\(Qwen4Optimised.releaseBase)/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.ple1.part\(String(format: "%02d", i))")
                 }.map { URLRequest(url: $0) }
-                beginMultiPart(
+                let (_, staged) = FileDownloader.resumableStagedProgress(
+                    for: ple1Dest,
+                    expectedPartSizes: Qwen4Optimised.ple1PartSizes
+                )
+                remainingFinalBytes += max(0, Qwen4Optimised.ple1Bytes - staged)
+                maxSinglePartBytes = max(maxSinglePartBytes, Qwen4Optimised.ple1MaxPartBytes)
+                steps.append(.multiPart(
                     id: Self.downloadId(repoId: Qwen4Optimised.repoId, path: Qwen4Optimised.shard2Ple1),
                     label: "Qwen4 UD-IQ1_M Shard 2 (.ple1 · 2.88 GB)",
                     requests: parts,
                     destination: ple1Dest,
+                    partSizes: Qwen4Optimised.ple1PartSizes,
                     expectedBytes: Qwen4Optimised.ple1Bytes
-                )
-                queued += 1
+                ))
             } else if !hasCompactPLE && fm.fileExists(atPath: s2Path.path) {
                 compactQwen4Shard2(s2Path, thenDownload: nil)
             }
+
+            if !hasShard1 {
+                let parts = (1...Qwen4Optimised.pmoePartCount).compactMap { i in
+                    URL(string: "\(Qwen4Optimised.releaseBase)/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.pmoe.part\(String(format: "%02d", i))")
+                }.map { URLRequest(url: $0) }
+                let (_, staged) = FileDownloader.resumableStagedProgress(
+                    for: s1PmoePath,
+                    expectedPartSizes: Qwen4Optimised.pmoePartSizes
+                )
+                remainingFinalBytes += max(0, Qwen4Optimised.pmoeBytes - staged)
+                maxSinglePartBytes = max(maxSinglePartBytes, Qwen4Optimised.pmoeMaxPartBytes)
+                steps.append(.multiPart(
+                    id: Self.downloadId(repoId: Qwen4Optimised.repoId, path: Qwen4Optimised.shard1Pmoe),
+                    label: "Qwen4 UD-IQ1_M Shard 1 (.pmoe · 10.83 GB)",
+                    requests: parts,
+                    destination: s1PmoePath,
+                    partSizes: Qwen4Optimised.pmoePartSizes,
+                    expectedBytes: Qwen4Optimised.pmoeBytes
+                ))
+            }
+
             if includeDFlash {
                 let dflashRel = useLightDraft ? Qwen4Optimised.dflashQ4 : Qwen4Optimised.dflashQ8
                 let dflashPath = folder.appendingPathComponent(dflashRel).path
                 if !fm.fileExists(atPath: dflashPath) {
-                    download(repoId: Qwen4Optimised.repoId, paths: [dflashRel], kind: .gguf)
-                    queued += 1
+                    remainingFinalBytes += useLightDraft
+                        ? Qwen4Optimised.dflashQ4ApproxBytes
+                        : Qwen4Optimised.dflashQ8ApproxBytes
+                    steps.append(.singleHF(relPath: dflashRel))
                 }
             }
-            if queued == 0 && compactingQwen4Status == nil {
+
+            if steps.isEmpty && compactingQwen4Status == nil {
                 notice = "Optimised Qwen4-35B-A3B (.pmoe + .ple1) is already installed."
                 refresh()
-            } else if queued > 0 {
-                notice = "Downloading \(queued) pre-packed file(s) (.pmoe + .ple1 = 13.71 GB) · M2 96k preset applied"
+                return
             }
+
+            // Preflight free space against final remaining size + ONE temp part (not all parts).
+            let requiredBytes = remainingFinalBytes + maxSinglePartBytes
+            if requiredBytes > 0, let available = FileDownloader.availableDiskBytes(at: root), available < requiredBytes {
+                let finalGB = Double(remainingFinalBytes) / 1_000_000_000.0
+                let partGB = Double(maxSinglePartBytes) / 1_000_000_000.0
+                let totalGB = Double(requiredBytes) / 1_000_000_000.0
+                let availGB = Double(available) / 1_000_000_000.0
+                notice = String(
+                    format: "Not enough free space for Qwen4: needs %.2f GB (%.2f GB final + %.2f GB temp part), only %.2f GB free.",
+                    totalGB, finalGB, partGB, availGB
+                )
+                appLog("qwen4 preflight failed: \(notice ?? "")", source: "models")
+                return
+            }
+
+            func runStep(_ idx: Int) {
+                guard idx < steps.count else {
+                    self.notice = "Qwen4-35B-A3B (.pmoe + .ple1) ready · M2 96k preset applied"
+                    self.refresh()
+                    return
+                }
+                switch steps[idx] {
+                case .multiPart(let id, let label, let requests, let destination, let partSizes, let expectedBytes):
+                    self.beginMultiPart(
+                        id: id,
+                        label: label,
+                        requests: requests,
+                        destination: destination,
+                        expectedPartSizes: partSizes,
+                        expectedBytes: expectedBytes,
+                        onFinished: { succeeded in
+                            if succeeded {
+                                runStep(idx + 1)
+                            }
+                        }
+                    )
+                case .singleHF(let relPath):
+                    guard let safePath = Self.safeRelativePath(relPath),
+                          let url = HuggingFaceClient.downloadURL(repoId: Qwen4Optimised.repoId, path: safePath)
+                    else {
+                        runStep(idx + 1)
+                        return
+                    }
+                    let folderName = Self.repoFolderName(Qwen4Optimised.repoId)
+                    self.kindByRepo[Qwen4Optimised.repoId] = .gguf
+                    self.pendingByRepo[Qwen4Optimised.repoId, default: 0] += 1
+                    self.begin(
+                        id: Self.downloadId(repoId: Qwen4Optimised.repoId, path: safePath),
+                        label: "\(folderName)/\(safePath)",
+                        request: self.client.request(for: url),
+                        destination: folder.appendingPathComponent(safePath),
+                        repoId: Qwen4Optimised.repoId,
+                        onFinished: { succeeded in
+                            if succeeded {
+                                runStep(idx + 1)
+                            }
+                        }
+                    )
+                }
+            }
+
+            notice = String(
+                format: "Streaming %d file(s) sequentially (%.2f GB final + %.2f GB max temp part) · M2 96k preset applied",
+                steps.count,
+                Double(remainingFinalBytes) / 1_000_000_000.0,
+                Double(maxSinglePartBytes) / 1_000_000_000.0
+            )
+            runStep(0)
             return
         }
         if compactPLE1 && !hasCompactPLE {
@@ -963,12 +1082,19 @@ final class ModelStore: ObservableObject {
     // MARK: - Internals
 
     private func beginMultiPart(
-        id: String, label: String, requests: [URLRequest], destination: URL, expectedBytes: Int64
+        id: String,
+        label: String,
+        requests: [URLRequest],
+        destination: URL,
+        expectedPartSizes: [Int64] = [],
+        expectedBytes: Int64,
+        onFinished: ((Bool) -> Void)? = nil
     ) {
         upsert(ActiveDownload(id: id, label: label))
         FileDownloader.shared.downloadParts(
             requests,
             to: destination,
+            expectedPartSizes: expectedPartSizes,
             expectedBytes: expectedBytes,
             onProgress: { fraction in
                 DispatchQueue.main.async { self.setProgress(id: id, fraction: fraction) }
@@ -980,8 +1106,10 @@ final class ModelStore: ObservableObject {
                         self.downloads.removeAll { $0.id == id }
                         self.notice = "downloaded \(label)"
                         self.refresh()
+                        onFinished?(true)
                     case .failure(let error):
                         self.setFailure(id: id, message: error.localizedDescription)
+                        onFinished?(false)
                     }
                 }
             })
@@ -989,7 +1117,8 @@ final class ModelStore: ObservableObject {
 
     private func begin(
         id: String, label: String, request: URLRequest, destination: URL,
-        repoId: String? = nil
+        repoId: String? = nil,
+        onFinished: ((Bool) -> Void)? = nil
     ) {
         upsert(ActiveDownload(id: id, label: label))
         FileDownloader.shared.download(
@@ -1012,6 +1141,7 @@ final class ModelStore: ObservableObject {
                             self.compactQwen4Shard2(destination, thenDownload: pending)
                         }
                         #endif
+                        onFinished?(true)
                     case .failure(let error):
                         if self.pendingCompactQwen4?.shard2DownloadId == id {
                             self.pendingCompactQwen4 = nil
@@ -1020,6 +1150,7 @@ final class ModelStore: ObservableObject {
                         // Still dec the count: a retry would otherwise push it
                         // past zero and the auto-configuration never fires.
                         if let repoId { self.finishRepo(repoId: repoId) }
+                        onFinished?(false)
                     }
                 }
             })

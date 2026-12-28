@@ -233,6 +233,21 @@ jobs:
         run: |
           cd ios-app && ./fetch-phonon-core.sh
 
+      # Kernarium Linux 6.18 runtime frameworks (~27 MB zip) for in-process ARM64 Linux shell.
+      - name: Restore Kernarium Linux 6.18 runtime frameworks
+        uses: actions/cache@v4
+        with:
+          path: |
+            ios-app/Frameworks/KRuntime_6_18_4K.framework
+            ios-app/Frameworks/KosmicKrisp.framework
+            ios-app/Frameworks/MesaEGL.framework
+            ios-app/Frameworks/MesaGallium.framework
+          key: ${{ runner.os }}-kernarium-${{ hashFiles('ios-app/scripts/fetch-kernarium-runtime.sh') }}
+
+      - name: Fetch Kernarium Linux 6.18 runtime frameworks
+        run: |
+          bash ios-app/scripts/fetch-kernarium-runtime.sh --from-release
+
       - name: Build KimiHarnessCore static library (aarch64-apple-ios)
         run: |
           if ! command -v rustup >/dev/null 2>&1; then
@@ -415,9 +430,11 @@ jobs:
           # copy it in here, before the bundle is zipped.
           mkdir -p PocketLLM.app/Frameworks
           cp "$GITHUB_WORKSPACE/ios-app/sd-libs-device/libsdcpp_ios.dylib" PocketLLM.app/Frameworks/
-          if [ -d "$GITHUB_WORKSPACE/ios-app/Frameworks/KRuntime_6_18_4K.framework" ]; then
-            cp -R "$GITHUB_WORKSPACE/ios-app/Frameworks/KRuntime_6_18_4K.framework" PocketLLM.app/Frameworks/
-          fi
+          for fw in KRuntime_6_18_4K.framework KosmicKrisp.framework MesaEGL.framework MesaGallium.framework; do
+            if [ -d "$GITHUB_WORKSPACE/ios-app/Frameworks/$fw" ]; then
+              cp -R "$GITHUB_WORKSPACE/ios-app/Frameworks/$fw" PocketLLM.app/Frameworks/
+            fi
+          done
           rm -rf Payload
           mkdir Payload && cp -R PocketLLM.app Payload/
           zip -qry PocketLLM-unsigned.ipa Payload
@@ -437,6 +454,8 @@ jobs:
           # sdcpp must be inside the bundle as a dylib, not linked into the app.
           test -f "$APP/Frameworks/libsdcpp_ios.dylib" || {
             echo "$APP/Frameworks/libsdcpp_ios.dylib is missing"; exit 1; }
+          test -f "$APP/Frameworks/KRuntime_6_18_4K.framework/KRuntime_6_18_4K" || {
+            echo "$APP/Frameworks/KRuntime_6_18_4K.framework is missing"; exit 1; }
           test -d "$APP/PlugIns/PocketLLMLiveActivity.appex" || {
             echo "$APP/PlugIns/PocketLLMLiveActivity.appex is missing"; exit 1; }
           BIN="$APP/PocketLLM"
