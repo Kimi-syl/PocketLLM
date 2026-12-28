@@ -82,7 +82,7 @@ final class AudioStudioEngine: NSObject, ObservableObject, AVAudioPlayerDelegate
             repoId: "mlx-community/VoxCPM2-4bit",
             sizeLabel: "2.20 GB",
             voiceMode: .optionalClone,
-            supportsMultilingual: false,
+            supportsMultilingual: true,
             supportsVoiceCloning: true
         ),
         StudioModelOption(
@@ -440,6 +440,11 @@ final class AudioStudioEngine: NSObject, ObservableObject, AVAudioPlayerDelegate
     func cancelGeneration() {
         generationTask?.cancel()
         generationTask = nil
+    }
+
+    func reportError(_ message: String) {
+        lastError = message
+        appLog("audio-studio: \(message)", source: "tts")
     }
 
     // MARK: - Playback & Library

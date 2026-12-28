@@ -85,7 +85,7 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
             subtitle: "Studio 48 kHz Chinese / English / 30+ languages (~2.20 GB)",
             repoId: "mlx-community/VoxCPM2-4bit",
             approxSizeLabel: "~2.20 GB",
-            supportsMultilingual: false,
+            supportsMultilingual: true,
             prefersRefText: false
         ),
     ]

@@ -54,8 +54,13 @@ struct AudioStudioView: View {
                 allowedContentTypes: [.plainText, .text, .utf8PlainText],
                 allowsMultipleSelection: false
             ) { result in
-                if case .success(let urls) = result, let url = urls.first {
-                    importTextFile(url)
+                switch result {
+                case .success(let urls):
+                    if let url = urls.first {
+                        importTextFile(url)
+                    }
+                case .failure(let error):
+                    studio.reportError("Text import failed: \(error.localizedDescription)")
                 }
             }
         }
@@ -371,8 +376,11 @@ struct AudioStudioView: View {
                     }
                 }
                 .onDelete { offsets in
-                    for idx in offsets {
-                        studio.deleteRecording(studio.savedRecordings[idx])
+                    let toDelete = offsets.compactMap { idx in
+                        idx < studio.savedRecordings.count ? studio.savedRecordings[idx] : nil
+                    }
+                    for item in toDelete {
+                        studio.deleteRecording(item)
                     }
                 }
             }
@@ -435,11 +443,14 @@ struct AudioStudioView: View {
     private func importTextFile(_ url: URL) {
         let accessed = url.startAccessingSecurityScopedResource()
         defer { if accessed { url.stopAccessingSecurityScopedResource() } }
-        if let content = try? String(contentsOf: url, encoding: .utf8) {
+        do {
+            let content = try String(contentsOf: url, encoding: .utf8)
             scriptText = content
             if scriptTitle.isEmpty {
                 scriptTitle = url.deletingPathExtension().lastPathComponent
             }
+        } catch {
+            studio.reportError("Could not read '\(url.lastPathComponent)': \(error.localizedDescription)")
         }
     }
 

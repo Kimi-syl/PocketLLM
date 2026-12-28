@@ -200,8 +200,11 @@ struct VoiceCloneContentView: View {
                     }
                 }
                 .onDelete { offsets in
-                    for idx in offsets {
-                        cloner.deleteProfile(cloner.profiles[idx])
+                    let toDelete = offsets.compactMap { idx in
+                        idx < cloner.profiles.count ? cloner.profiles[idx] : nil
+                    }
+                    for profile in toDelete {
+                        cloner.deleteProfile(profile)
                     }
                 }
             }
