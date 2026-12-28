@@ -44,48 +44,93 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
 
     static let catalog: [CloneModelOption] = [
         CloneModelOption(
-            id: "pocket-tts",
-            title: "Pocket-TTS 100M · English",
-            subtitle: "Ultra-lightweight (~229 MB) · fast zero-shot voice cloning · no transcript needed",
-            repoId: "mlx-community/pocket-tts",
-            approxSizeLabel: "~229 MB",
-            supportsMultilingual: false,
-            prefersRefText: false
-        ),
-        CloneModelOption(
-            id: "chatterbox-turbo-4bit",
-            title: "Chatterbox Turbo 4-bit · Expressive",
-            subtitle: "Compact (~398 MB) · expressive English cloning + [laugh], [chuckle], [sigh]",
-            repoId: "mlx-community/chatterbox-turbo-4bit",
-            approxSizeLabel: "~398 MB",
-            supportsMultilingual: false,
-            prefersRefText: false
-        ),
-        CloneModelOption(
-            id: "qwen3-tts-0.6b-4bit",
-            title: "Qwen3-TTS 0.6B (4-bit) · Multilingual",
-            subtitle: "EN / ZH / JA / KO / FR / DE / ES / PT · zero-shot cloning (~1.63 GB)",
-            repoId: "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-4bit",
-            approxSizeLabel: "~1.63 GB",
+            id: "omnivoice-bf16",
+            title: "OmniVoice · Full bf16 (600+ Langs)",
+            subtitle: "1.56 GB · Unquantized bf16 Qwen3 diffusion + HiggsAudioV2 codec · top likeness for 8 GB iPad",
+            repoId: "mlx-community/OmniVoice-bf16",
+            approxSizeLabel: "1.56 GB",
             supportsMultilingual: true,
             prefersRefText: true
+        ),
+        CloneModelOption(
+            id: "qwen3-tts-1.7b-6bit",
+            title: "Qwen3-TTS 1.7B Base (6-bit) · Flagship",
+            subtitle: "2.59 GB · Full 1.7B multilingual (EN/ZH/JA/KO/EU) · add transcript for ICL cloning",
+            repoId: "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-6bit",
+            approxSizeLabel: "2.59 GB",
+            supportsMultilingual: true,
+            prefersRefText: true
+        ),
+        CloneModelOption(
+            id: "qwen3-tts-1.7b-8bit",
+            title: "Qwen3-TTS 1.7B Base (8-bit) · Max Quality",
+            subtitle: "2.96 GB · Highest-fidelity 1.7B Qwen3 cloning (close Qwen4 LLM first on 8 GB iPad)",
+            repoId: "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-8bit",
+            approxSizeLabel: "2.96 GB",
+            supportsMultilingual: true,
+            prefersRefText: true
+        ),
+        CloneModelOption(
+            id: "voxcpm2-8bit",
+            title: "VoxCPM2 2B (8-bit · 48 kHz Studio)",
+            subtitle: "3.08 GB · 48 kHz Chinese / English / 30+ languages · rich timbre & prosody",
+            repoId: "mlx-community/VoxCPM2-8bit",
+            approxSizeLabel: "3.08 GB",
+            supportsMultilingual: true,
+            prefersRefText: true
+        ),
+        CloneModelOption(
+            id: "chatterbox-multilingual-v3",
+            title: "Chatterbox Multilingual v3 (Full fp16)",
+            subtitle: "2.59 GB · Full 520M LLaMA fp16 · 23 languages · expressive zero-shot cloning",
+            repoId: "mlx-community/chatterbox-multilingual-v3",
+            approxSizeLabel: "2.59 GB",
+            supportsMultilingual: true,
+            prefersRefText: false
+        ),
+        CloneModelOption(
+            id: "chatterbox-fp16",
+            title: "Chatterbox English (Full fp16)",
+            subtitle: "2.46 GB · Unquantized fp16 Resemble AI cloning · far stronger than Turbo 4-bit",
+            repoId: "mlx-community/chatterbox-fp16",
+            approxSizeLabel: "2.46 GB",
+            supportsMultilingual: false,
+            prefersRefText: false
+        ),
+        CloneModelOption(
+            id: "spark-tts-0.5b-bf16",
+            title: "Spark-TTS 0.5B (Full bf16)",
+            subtitle: "2.79 GB · Unquantized BiCodec + ECAPA-TDNN + Wav2Vec2 · strong ZH/EN cloning",
+            repoId: "mlx-community/Spark-TTS-0.5B-bf16",
+            approxSizeLabel: "2.79 GB",
+            supportsMultilingual: false,
+            prefersRefText: true
+        ),
+        CloneModelOption(
+            id: "irodori-tts-v5-fp16",
+            title: "Irodori-TTS v5 Small (fp16)",
+            subtitle: "2.68 GB · Unquantized fp16 · expressive Japanese & English cloning",
+            repoId: "mlx-community/Irodori-TTS-v5-Small-fp16",
+            approxSizeLabel: "2.68 GB",
+            supportsMultilingual: false,
+            prefersRefText: false
         ),
         CloneModelOption(
             id: "qwen3-tts-0.6b-8bit",
-            title: "Qwen3-TTS 0.6B (8-bit) · Multilingual HQ",
-            subtitle: "Higher fidelity multilingual cloning (~1.90 GB)",
+            title: "Qwen3-TTS 0.6B Base (8-bit · Lighter)",
+            subtitle: "1.90 GB · Lighter multilingual cloning",
             repoId: "mlx-community/Qwen3-TTS-12Hz-0.6B-Base-8bit",
-            approxSizeLabel: "~1.90 GB",
+            approxSizeLabel: "1.90 GB",
             supportsMultilingual: true,
             prefersRefText: true
         ),
         CloneModelOption(
-            id: "voxcpm2-4bit",
-            title: "VoxCPM2 2B (4-bit · 48 kHz)",
-            subtitle: "Studio 48 kHz Chinese / English / 30+ languages (~2.20 GB)",
-            repoId: "mlx-community/VoxCPM2-4bit",
-            approxSizeLabel: "~2.20 GB",
-            supportsMultilingual: true,
+            id: "pocket-tts",
+            title: "Pocket-TTS 100M (Lightweight)",
+            subtitle: "229 MB · Fast basic English cloning",
+            repoId: "mlx-community/pocket-tts",
+            approxSizeLabel: "229 MB",
+            supportsMultilingual: false,
             prefersRefText: false
         ),
     ]
@@ -106,6 +151,8 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
     @Published var selectedModelId: String {
         didSet { UserDefaults.standard.set(selectedModelId, forKey: Key.modelId) }
     }
+    @Published var useCustomRepo: Bool = false
+    @Published var customRepoId: String = ""
     @Published private(set) var loadState: LoadState = .unloaded
     @Published private(set) var profiles: [VoiceProfile] = []
     @Published var selectedProfileId: UUID?
@@ -139,12 +186,19 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
         Self.catalog.first { $0.id == selectedModelId } ?? Self.catalog[0]
     }
 
+    var effectiveRepoId: String {
+        if useCustomRepo {
+            return customRepoId.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return selectedModelOption.repoId
+    }
+
     var selectedProfile: VoiceProfile? {
         profiles.first { $0.id == selectedProfileId }
     }
 
     var isModelLoaded: Bool {
-        loadedModel != nil && loadedModelId == selectedModelId
+        loadedModel != nil && loadedModelId == effectiveRepoId
     }
 
     override init() {
@@ -153,7 +207,7 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
         clipsDir = rootDir.appendingPathComponent("clips", isDirectory: true)
         outputsDir = rootDir.appendingPathComponent("outputs", isDirectory: true)
         profilesURL = rootDir.appendingPathComponent("profiles.json")
-        selectedModelId = UserDefaults.standard.string(forKey: Key.modelId) ?? "pocket-tts"
+        selectedModelId = UserDefaults.standard.string(forKey: Key.modelId) ?? "omnivoice-bf16"
         super.init()
 
         try? FileManager.default.createDirectory(at: clipsDir, withIntermediateDirectories: true)
@@ -174,9 +228,14 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
     // MARK: - Model Lifecycle
 
     func loadSelectedModel() async {
-        let option = selectedModelOption
-        if loadedModel != nil, loadedModelId == option.id {
-            loadState = .ready(option.title)
+        let repo = effectiveRepoId
+        guard !repo.isEmpty else {
+            lastError = "Enter a valid Hugging Face MLX repository ID."
+            return
+        }
+        let displayTitle = useCustomRepo ? repo : selectedModelOption.title
+        if loadedModel != nil, loadedModelId == repo {
+            loadState = .ready(displayTitle)
             return
         }
 
@@ -185,20 +244,20 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
         AudioStudioEngine.shared.unloadModel()
         ComputeCoordinator.shared.freeImageEngine()
         lastError = nil
-        loadState = .loading("Downloading / loading \(option.title)…")
-        appLog("voice-clone: loading \(option.repoId)", source: "tts")
+        loadState = .loading("Downloading / loading \(displayTitle)…")
+        appLog("voice-clone: loading \(repo)", source: "tts")
 
         let token = AppSettings.shared.hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
         let hfToken: String? = token.isEmpty ? nil : token
 
         do {
-            let model = try await TTS.loadModel(modelRepo: option.repoId, hfToken: hfToken)
+            let model = try await TTS.loadModel(modelRepo: repo, hfToken: hfToken)
             Memory.cacheLimit = 256 * 1024 * 1024
             loadedModel = model
-            loadedModelId = option.id
-            loadState = .ready(option.title)
-            lastStatus = "\(option.title) ready (\(model.sampleRate) Hz)"
-            appLog("voice-clone: ready \(option.repoId) @ \(model.sampleRate) Hz", source: "tts")
+            loadedModelId = repo
+            loadState = .ready(displayTitle)
+            lastStatus = "\(displayTitle) ready (\(model.sampleRate) Hz)"
+            appLog("voice-clone: ready \(repo) @ \(model.sampleRate) Hz", source: "tts")
         } catch {
             loadedModel = nil
             loadedModelId = nil
@@ -221,7 +280,22 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
         isGenerating = false
     }
 
-    /// Removes downloaded MLX audio model caches from Caches to free iPad storage.
+    /// Deletes only the currently selected model's cached weights to reclaim iPad storage.
+    func deleteSelectedModelCache() {
+        let repo = effectiveRepoId
+        if loadedModelId == repo {
+            unloadModel()
+        }
+        if !repo.isEmpty, let dir = MLXDailyTTSEngine.cacheDirectory(for: repo) {
+            try? FileManager.default.removeItem(at: dir)
+            lastStatus = "Deleted cached weights for \(repo)."
+            appLog("voice-clone: deleted cache for \(repo)", source: "tts")
+        } else {
+            lastStatus = "No cached weights found for \(repo)."
+        }
+    }
+
+    /// Removes all downloaded MLX audio model caches from Caches to free iPad storage.
     func clearDownloadedModelCache() {
         unloadModel()
         let fm = FileManager.default
@@ -418,12 +492,13 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
             }
 
             let started = CFAbsoluteTimeGetCurrent()
-            self.lastStatus = "Cloning '\(profile.name)' with \(option.title)…"
+            let modelName = self.useCustomRepo ? self.effectiveRepoId : option.title
+            self.lastStatus = "Cloning '\(profile.name)' with \(modelName)…"
 
             do {
                 let (_, refAudio) = try loadAudioArray(from: clipFile, sampleRate: model.sampleRate)
                 let refTextArg: String? = refTextTrimmed.isEmpty ? nil : refTextTrimmed
-                let langArg: String? = option.supportsMultilingual ? language : nil
+                let langArg: String? = (option.supportsMultilingual || self.useCustomRepo) ? language : nil
 
                 let outputArray = try await model.generate(
                     text: trimmed,
@@ -432,6 +507,7 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
                     refText: refTextArg,
                     language: langArg
                 )
+                Memory.clearCache()
                 guard !Task.isCancelled else {
                     self.isGenerating = false
                     return

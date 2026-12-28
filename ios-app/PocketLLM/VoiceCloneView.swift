@@ -55,20 +55,33 @@ struct VoiceCloneContentView: View {
 
     private var modelSection: some View {
         Section {
-            Picker("Cloning Model", selection: $cloner.selectedModelId) {
-                ForEach(VoiceCloneEngine.catalog) { option in
-                    Text("\(option.title) (\(option.approxSizeLabel))").tag(option.id)
+            Toggle("Custom Hugging Face MLX Repo", isOn: $cloner.useCustomRepo)
+                .onChange(of: cloner.useCustomRepo) { _, _ in
+                    if cloner.loadState != .unloaded { cloner.unloadModel() }
                 }
-            }
-            .onChange(of: cloner.selectedModelId) { _, _ in
-                if cloner.loadState != .unloaded {
-                    cloner.unloadModel()
-                }
-            }
 
-            Text(cloner.selectedModelOption.subtitle)
-                .font(.caption)
-                .foregroundStyle(.secondary)
+            if cloner.useCustomRepo {
+                TextField("mlx-community/...", text: $cloner.customRepoId)
+                    .textInputAutocapitalization(.never)
+                    .autocorrectionDisabled()
+                    .font(.callout.monospaced())
+            } else {
+                Picker("Cloning Model", selection: $cloner.selectedModelId) {
+                    ForEach(VoiceCloneEngine.catalog) { option in
+                        let cached = MLXDailyTTSEngine.isCached(repoId: option.repoId) ? " ✓" : " ⬇"
+                        Text("\(option.title) (\(option.approxSizeLabel))\(cached)").tag(option.id)
+                    }
+                }
+                .onChange(of: cloner.selectedModelId) { _, _ in
+                    if cloner.loadState != .unloaded {
+                        cloner.unloadModel()
+                    }
+                }
+
+                Text(cloner.selectedModelOption.subtitle)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
 
             switch cloner.loadState {
             case .unloaded:
@@ -97,14 +110,21 @@ struct VoiceCloneContentView: View {
                 }
             }
 
-            Button("Clear Cached Voice-Clone Weights", role: .destructive) {
-                cloner.clearDownloadedModelCache()
+            HStack {
+                Button("Delete Selected Cache", role: .destructive) {
+                    cloner.deleteSelectedModelCache()
+                }
+                .font(.footnote)
+                Spacer()
+                Button("Clear All Audio Cache", role: .destructive) {
+                    cloner.clearDownloadedModelCache()
+                }
+                .font(.footnote)
             }
-            .font(.footnote)
         } header: {
             Text("On-Device Voice Cloning Engine (MLX)")
         } footer: {
-            Text("Runs locally on Apple Silicon GPU via MLX. Pocket-TTS (~229 MB) is fastest for English; Qwen3-TTS 0.6B (~1.6 GB) supports Chinese, English, Japanese, Korean, and European languages. Unload after cloning to free RAM for Qwen4-35B-A3B.")
+            Text("Recommended for strong likeness on 8 GB iPad: OmniVoice bf16 (1.56 GB, unquantized, 600+ langs), Qwen3-TTS 1.7B Base 6-bit/8-bit (2.6–3.0 GB), VoxCPM2 8-bit 48 kHz (3.1 GB), or Chatterbox Full fp16 (2.5 GB). Unload LLM first for 3 GB models.")
                 .font(.footnote)
         }
     }
@@ -114,10 +134,8 @@ struct VoiceCloneContentView: View {
     private var referenceCaptureSection: some View {
         Section {
             TextField("Voice profile name (e.g. My Voice)", text: $newProfileName)
-            if cloner.selectedModelOption.prefersRefText {
-                TextField("Transcript of reference clip (improves Qwen3-TTS cloning)", text: $newRefText, axis: .vertical)
-                    .lineLimit(2...4)
-            }
+            TextField("Exact transcript of reference clip (strongly improves cloning likeness)", text: $newRefText, axis: .vertical)
+                .lineLimit(2...4)
 
             HStack(spacing: 12) {
                 if cloner.isRecording {
@@ -207,6 +225,32 @@ struct VoiceCloneContentView: View {
                         cloner.deleteProfile(profile)
                     }
                 }
+
+                if let selected = cloner.selectedProfile {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("Selected Profile Transcript (ICL Cloning)")
+                            .font(.caption.weight(.semibold))
+                        TextField(
+                            "Type the exact words spoken in '\(selected.name)'…",
+                            text: Binding(
+                                get: { cloner.selectedProfile?.refText ?? "" },
+                                set: { updatedText in
+                                    if var p = cloner.selectedProfile {
+                                        p.refText = updatedText
+                                        cloner.updateProfile(p)
+                                    }
+                                }
+                            ),
+                            axis: .vertical
+                        )
+                        .lineLimit(2...4)
+                        .font(.callout)
+                        Text("Tip: OmniVoice, Qwen3-TTS 1.7B, VoxCPM2, and Spark-TTS achieve dramatically higher voice likeness when the exact transcript of your 6–12s reference clip is filled in.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(.vertical, 4)
+                }
             }
         } header: {
             Text("2. Saved Voice Profiles (\(cloner.profiles.count))")
@@ -217,7 +261,7 @@ struct VoiceCloneContentView: View {
 
     private var synthesisSection: some View {
         Section {
-            if cloner.selectedModelOption.supportsMultilingual {
+            if cloner.selectedModelOption.supportsMultilingual || cloner.useCustomRepo {
                 Picker("Target Language", selection: $selectedLanguage) {
                     ForEach(VoiceCloneEngine.supportedLanguages, id: \.self) { lang in
                         Text(lang).tag(lang)

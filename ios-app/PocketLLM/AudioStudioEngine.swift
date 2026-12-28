@@ -76,8 +76,38 @@ final class AudioStudioEngine: NSObject, ObservableObject, AVAudioPlayerDelegate
             supportsVoiceCloning: false
         ),
         StudioModelOption(
+            id: "omnivoice-bf16",
+            title: "OmniVoice · Full bf16 (600+ Langs)",
+            subtitle: "1.56 GB · Unquantized bf16 Qwen3 diffusion · strong long-form voice cloning",
+            repoId: "mlx-community/OmniVoice-bf16",
+            sizeLabel: "1.56 GB",
+            voiceMode: .optionalClone,
+            supportsMultilingual: true,
+            supportsVoiceCloning: true
+        ),
+        StudioModelOption(
+            id: "qwen3-base-1.7b-6bit",
+            title: "Qwen3-TTS 1.7B Base (6-bit · Flagship Clone)",
+            subtitle: "2.59 GB · Full 1.7B multilingual long-form narration with voice cloning",
+            repoId: "mlx-community/Qwen3-TTS-12Hz-1.7B-Base-6bit",
+            sizeLabel: "2.59 GB",
+            voiceMode: .optionalClone,
+            supportsMultilingual: true,
+            supportsVoiceCloning: true
+        ),
+        StudioModelOption(
+            id: "voxcpm2-8bit",
+            title: "VoxCPM2 2B (8-bit · 48 kHz Studio)",
+            subtitle: "3.08 GB · Studio 48 kHz · 30+ languages · supports voice cloning",
+            repoId: "mlx-community/VoxCPM2-8bit",
+            sizeLabel: "3.08 GB",
+            voiceMode: .optionalClone,
+            supportsMultilingual: true,
+            supportsVoiceCloning: true
+        ),
+        StudioModelOption(
             id: "voxcpm2-4bit",
-            title: "VoxCPM2 2B (4-bit · 48 kHz)",
+            title: "VoxCPM2 2B (4-bit · 48 kHz Lighter)",
             subtitle: "2.20 GB · Studio 48 kHz · 30+ languages · supports voice cloning",
             repoId: "mlx-community/VoxCPM2-4bit",
             sizeLabel: "2.20 GB",
