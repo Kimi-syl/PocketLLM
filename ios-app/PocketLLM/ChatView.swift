@@ -27,8 +27,18 @@ struct ChatView: View {
     // StateObject, not State: both engines are ObservableObjects whose @Published
     // status the header shows, and @State would never re-render on a change.
     @ObservedObject private var engine = LocalEngine.shared
+    @ObservedObject private var agent = KimiAgentEngine.shared
     @StateObject private var mlx = MLXEngine()
+    @AppStorage("chat.agentToolsEnabled") private var agentToolsEnabled = true
+    @State private var toolTraces: [UUID: [String]] = [:]
+    @State private var expandedTraces: Set<UUID> = []
     @State private var showModelPicker = false
+
+    private var activeToolCount: Int {
+        AgentToolExecutor.catalog.filter {
+            $0.id == "update_state" || !settings.disabledAgentTools.contains($0.id)
+        }.count
+    }
 
     /// The backend choice persists across launches, but as a raw string in
     /// AppSettings so that file never has to know about a view's enum.
@@ -84,7 +94,12 @@ struct ChatView: View {
                     .textFieldStyle(.roundedBorder)
                 if busy && currentMode != .remote {
                     Button("Stop") {
-                        if currentMode == .mlx { mlx.stop() } else { engine.stop() }
+                        if currentMode == .mlx {
+                            mlx.stop()
+                        } else {
+                            agent.stop()
+                            engine.stop()
+                        }
                     }
                 }
                 // An attached photo is itself a message: send() falls back to a
@@ -135,6 +150,34 @@ struct ChatView: View {
                 .foregroundStyle(.secondary)
             }
             Spacer()
+            if currentMode == .local {
+                Button {
+                    agentToolsEnabled.toggle()
+                } label: {
+                    Label(
+                        agentToolsEnabled ? "Agent (\(activeToolCount))" : "Agent Off",
+                        systemImage: agentToolsEnabled ? "wrench.and.screwdriver.fill" : "wrench.and.screwdriver"
+                    )
+                    .font(.caption2.weight(.semibold))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+                .tint(agentToolsEnabled ? .accentColor : .secondary)
+            }
+            if !messages.isEmpty || agent.chatSessionId != nil {
+                Button {
+                    guard !busy else { return }
+                    messages.removeAll()
+                    toolTraces.removeAll()
+                    expandedTraces.removeAll()
+                    error = nil
+                    agent.resetChatSession()
+                } label: {
+                    Image(systemName: "square.and.pencil").font(.footnote)
+                }
+                .buttonStyle(.plain)
+                .disabled(busy)
+            }
             Button { showDetails = true } label: {
                 Image(systemName: "info.circle").font(.footnote)
             }
@@ -218,12 +261,54 @@ struct ChatView: View {
     @ViewBuilder
     private func messageRow(_ message: OpenAIClient.Message) -> some View {
         let isUser = message.role == "user"
+        let trace = toolTraces[message.id] ?? []
         VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
+        if !isUser && !trace.isEmpty {
+            VStack(alignment: .leading, spacing: 3) {
+                Button {
+                    if expandedTraces.contains(message.id) {
+                        expandedTraces.remove(message.id)
+                    } else {
+                        expandedTraces.insert(message.id)
+                    }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: isStreaming(message) ? "gearshape.2.fill" : "wrench.and.screwdriver")
+                            .font(.caption2)
+                        Text(isStreaming(message)
+                             ? (trace.last ?? "Running tools…")
+                             : "Used \(trace.count) agent tool step\(trace.count == 1 ? "" : "s")")
+                            .font(.caption2.monospaced())
+                            .lineLimit(1)
+                        Image(systemName: expandedTraces.contains(message.id) ? "chevron.up" : "chevron.down")
+                            .font(.caption2)
+                    }
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 8)
+                    .padding(.vertical, 4)
+                    .background(Color(.systemGray6), in: Capsule())
+                }
+                .buttonStyle(.plain)
+
+                if expandedTraces.contains(message.id) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        ForEach(Array(trace.enumerated()), id: \.offset) { _, line in
+                            Text("• \(line)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(8)
+                    .background(Color(.systemGray6), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+            .padding(.horizontal)
+        }
         HStack(alignment: .top) {
             if isUser { Spacer(minLength: 40) }
             Group {
                 if isUser || isStreaming(message) {
-                    Text(message.content)
+                    Text(message.content.isEmpty && isStreaming(message) ? "Thinking…" : message.content)
                 } else {
                     Markdown(message.content)
                         .markdownTheme(.chat)
@@ -414,6 +499,42 @@ struct ChatView: View {
                 }
             }
             let idx = messages.count - 1
+            let assistantId = assistantMsg.id
+            if currentMode == .local && agentToolsEnabled {
+                agent.sendChatTurn(
+                    text,
+                    maxTurns: 8,
+                    onTurnReset: {
+                        if idx < messages.count && messages[idx].id == assistantId {
+                            messages[idx].content = ""
+                        }
+                    },
+                    onToken: { piece in
+                        if idx < messages.count && messages[idx].id == assistantId {
+                            messages[idx].content += piece
+                        }
+                    },
+                    onToolActivity: { line in
+                        var list = toolTraces[assistantId] ?? []
+                        if list.last != line {
+                            list.append(line)
+                            toolTraces[assistantId] = list
+                        }
+                    },
+                    onComplete: { result in
+                        busy = false
+                        switch result {
+                        case .success(let finalText):
+                            if idx < messages.count && messages[idx].id == assistantId, !finalText.isEmpty {
+                                messages[idx].content = finalText
+                            }
+                        case .failure(let err):
+                            self.error = err.localizedDescription
+                        }
+                    }
+                )
+                return
+            }
             let onToken: (String) -> Void = { piece in
                 DispatchQueue.main.async {
                     // Guard: a stop+send between turns can shrink/reindex the

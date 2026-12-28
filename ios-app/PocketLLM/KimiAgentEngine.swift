@@ -66,6 +66,8 @@ final class KimiAgentEngine: ObservableObject {
 
     @Published var isRunning = false
     @Published var activeSessionId: String?
+    /// Session ID currently bound to the main Chat tab's multi-turn tool-calling conversation.
+    @Published var chatSessionId: String?
     @Published var sessions: [SessionSummary] = []
     @Published var status: StatusSnapshot?
     @Published var liveOutput: String = ""
@@ -78,6 +80,13 @@ final class KimiAgentEngine: ObservableObject {
     private var handle: OpaquePointer?
     private let queue = DispatchQueue(label: "ai.pocketllm.kimi-agent", qos: .userInitiated)
     private var memoryObserver: NSObjectProtocol?
+
+    private let callbackLock = NSLock()
+    private var chatTurnActive = false
+    private var onChatTurnReset: (() -> Void)?
+    private var onChatToken: ((String) -> Void)?
+    private var onChatToolActivity: ((String) -> Void)?
+    private var onChatComplete: ((Result<String, Error>) -> Void)?
 
     /// Workspace lives inside Documents/AgentWorkspace so iPad Files app can inspect/edit it.
     let workspaceURL: URL
@@ -234,6 +243,57 @@ final class KimiAgentEngine: ObservableObject {
         }
     }
 
+    /// Starts a fresh main-chat agent session and clears the KV cache.
+    func resetChatSession() {
+        chatSessionId = nil
+        LocalEngine.shared.clearKVCache()
+    }
+
+    /// Runs a multi-turn tool-calling turn directly from the main Chat tab.
+    /// Automatically starts a new Kimi Harness session on the first turn and
+    /// resumes `chatSessionId` on subsequent turns so state capsule, SQLite
+    /// history, and KV prefix cache persist across the conversation.
+    func sendChatTurn(
+        _ prompt: String,
+        maxTurns: Int = 8,
+        onTurnReset: @escaping () -> Void,
+        onToken: @escaping (String) -> Void,
+        onToolActivity: @escaping (String) -> Void,
+        onComplete: @escaping (Result<String, Error>) -> Void
+    ) {
+        let trimmed = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else {
+            onComplete(.success(""))
+            return
+        }
+        guard !isRunning else {
+            onComplete(.failure(NSError(domain: "KimiAgent", code: 1, userInfo: [
+                NSLocalizedDescriptionKey: "An agent turn is already running."
+            ])))
+            return
+        }
+        guard LocalEngine.shared.isReady else {
+            onComplete(.failure(NSError(domain: "KimiAgent", code: 2, userInfo: [
+                NSLocalizedDescriptionKey: "Load a local GGUF / PocketMoE model first."
+            ])))
+            return
+        }
+
+        callbackLock.lock()
+        chatTurnActive = true
+        onChatTurnReset = onTurnReset
+        onChatToken = onToken
+        onChatToolActivity = onToolActivity
+        onChatComplete = onComplete
+        callbackLock.unlock()
+
+        if let sid = chatSessionId {
+            resume(sessionId: sid, followUp: trimmed, maxTurns: maxTurns)
+        } else {
+            runTask(trimmed, maxTurns: maxTurns)
+        }
+    }
+
     func runTask(_ task: String, maxTurns: Int = 8) {
         let trimmed = task.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !isRunning else { return }
@@ -262,6 +322,9 @@ final class KimiAgentEngine: ObservableObject {
                     self.lastError = "Failed to initialize Kimi Harness."
                     self.isRunning = false
                 }
+                self.deliverChatCompletion(.failure(NSError(domain: "KimiAgent", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: self.lastError ?? "Failed to initialize Kimi Harness."
+                ])))
                 AgentBackgroundCoordinator.shared.endRun(
                     finalStatus: "failed",
                     modelName: LocalEngine.shared.loadedModelName,
@@ -304,6 +367,9 @@ final class KimiAgentEngine: ObservableObject {
         queue.async {
             guard let h = self.ensureHandle() else {
                 DispatchQueue.main.async { self.isRunning = false }
+                self.deliverChatCompletion(.failure(NSError(domain: "KimiAgent", code: 3, userInfo: [
+                    NSLocalizedDescriptionKey: "Harness handle unavailable."
+                ])))
                 AgentBackgroundCoordinator.shared.endRun(
                     finalStatus: "failed",
                     modelName: LocalEngine.shared.loadedModelName,
@@ -406,6 +472,30 @@ final class KimiAgentEngine: ObservableObject {
         }
     }
 
+    private func deliverChatCompletion(_ result: Result<String, Error>) {
+        callbackLock.lock()
+        let active = chatTurnActive
+        let completion = onChatComplete
+        chatTurnActive = false
+        onChatTurnReset = nil
+        onChatToken = nil
+        onChatToolActivity = nil
+        onChatComplete = nil
+        callbackLock.unlock()
+        guard active, let completion else { return }
+        DispatchQueue.main.async {
+            completion(result)
+        }
+    }
+
+    private func emitChatToolActivity(_ line: String) {
+        callbackLock.lock()
+        let cb = onChatToolActivity
+        callbackLock.unlock()
+        guard let cb else { return }
+        DispatchQueue.main.async { cb(line) }
+    }
+
     private func finishRunResponse(_ raw: UnsafeMutablePointer<CChar>?) {
         defer {
             DispatchQueue.main.async {
@@ -415,6 +505,9 @@ final class KimiAgentEngine: ObservableObject {
         }
         guard let raw else {
             DispatchQueue.main.async { self.lastError = "Null response from Kimi Harness." }
+            deliverChatCompletion(.failure(NSError(domain: "KimiAgent", code: 4, userInfo: [
+                NSLocalizedDescriptionKey: "Null response from Kimi Harness."
+            ])))
             AgentBackgroundCoordinator.shared.endRun(
                 finalStatus: "failed",
                 modelName: LocalEngine.shared.loadedModelName,
@@ -439,6 +532,9 @@ final class KimiAgentEngine: ObservableObject {
         guard let data = json.data(using: .utf8),
               let env = try? JSONDecoder().decode(Envelope<RunData>.self, from: data) else {
             DispatchQueue.main.async { self.lastError = "Invalid JSON from Kimi Harness." }
+            deliverChatCompletion(.failure(NSError(domain: "KimiAgent", code: 5, userInfo: [
+                NSLocalizedDescriptionKey: "Invalid JSON from Kimi Harness."
+            ])))
             AgentBackgroundCoordinator.shared.endRun(
                 finalStatus: "failed",
                 modelName: LocalEngine.shared.loadedModelName,
@@ -453,14 +549,28 @@ final class KimiAgentEngine: ObservableObject {
             return
         }
         if env.ok, let result = env.data {
+            let finalText = result.final_text ?? ""
+            callbackLock.lock()
+            let wasChatTurn = chatTurnActive
+            callbackLock.unlock()
             DispatchQueue.main.async {
                 self.activeSessionId = result.session_id
-                if let text = result.final_text, !text.isEmpty {
-                    self.liveOutput = text
+                if wasChatTurn {
+                    self.chatSessionId = result.session_id
+                }
+                if !finalText.isEmpty {
+                    self.liveOutput = finalText
                 }
                 if let err = result.error {
                     self.lastError = err
                 }
+            }
+            if let err = result.error, finalText.isEmpty {
+                deliverChatCompletion(.failure(NSError(domain: "KimiAgent", code: 6, userInfo: [
+                    NSLocalizedDescriptionKey: err
+                ])))
+            } else {
+                deliverChatCompletion(.success(finalText))
             }
             refreshSessions()
             // Read final status synchronously on this worker queue so the ended
@@ -498,7 +608,11 @@ final class KimiAgentEngine: ObservableObject {
                 summary: result.error ?? "Status: \(result.status)"
             )
         } else {
-            DispatchQueue.main.async { self.lastError = env.error ?? "Agent run failed." }
+            let errMsg = env.error ?? "Agent run failed."
+            DispatchQueue.main.async { self.lastError = errMsg }
+            deliverChatCompletion(.failure(NSError(domain: "KimiAgent", code: 7, userInfo: [
+                NSLocalizedDescriptionKey: errMsg
+            ])))
             AgentBackgroundCoordinator.shared.endRun(
                 finalStatus: "failed",
                 modelName: LocalEngine.shared.loadedModelName,
@@ -562,7 +676,14 @@ final class KimiAgentEngine: ObservableObject {
         let prompt = LocalEngine.shared.applyTemplate(pairs: pairs)
             ?? pairs.map { "<|\($0[0])|>\n\($0[1])" }.joined(separator: "\n") + "\n<|assistant|>\n"
 
-        DispatchQueue.main.async { self.liveOutput = "" }
+        callbackLock.lock()
+        let turnResetCB = onChatTurnReset
+        let tokenCB = onChatToken
+        callbackLock.unlock()
+        DispatchQueue.main.async {
+            self.liveOutput = ""
+            turnResetCB?()
+        }
         let result = LocalEngine.shared.generateAgentTurnSync(
             prompt: prompt,
             maxTokens: maxTokens,
@@ -572,6 +693,7 @@ final class KimiAgentEngine: ObservableObject {
         ) { piece in
             DispatchQueue.main.async {
                 self.liveOutput.append(piece)
+                tokenCB?(piece)
             }
         }
 
@@ -594,6 +716,12 @@ final class KimiAgentEngine: ObservableObject {
 
         let (cleanedText, parsedCalls) = Self.extractToolCalls(from: result.text)
         let finishReason = parsedCalls.isEmpty ? "stop" : "tool_calls"
+        if !parsedCalls.isEmpty {
+            let names = parsedCalls.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
+            if !names.isEmpty {
+                emitChatToolActivity("Running \(names.joined(separator: ", "))")
+            }
+        }
         AgentBackgroundCoordinator.shared.updateRun(
             status: "running",
             modelName: LocalEngine.shared.loadedModelName,
@@ -754,17 +882,25 @@ final class KimiAgentEngine: ObservableObject {
         if let payload = obj["data"] as? [String: Any],
            let name = (payload["name"] as? String) ?? (payload["tool"] as? String) {
             if let preview = payload["args_preview"] as? String, !preview.isEmpty {
-                appendEvent("\(kind): \(name) \(String(preview.prefix(80)))")
+                let line = "\(kind): \(name) \(String(preview.prefix(80)))"
+                appendEvent(line)
+                emitChatToolActivity("\(name): \(String(preview.prefix(64)))")
                 return
             }
             if let status = payload["status"] as? String {
-                appendEvent("\(kind): \(name) [\(status)]")
+                let line = "\(kind): \(name) [\(status)]"
+                appendEvent(line)
+                emitChatToolActivity("\(name) [\(status)]")
                 return
             }
             appendEvent("\(kind): \(name)")
+            emitChatToolActivity(name)
             return
         }
         appendEvent(kind)
+        if kind.contains("compact") {
+            emitChatToolActivity("Compacted context epoch")
+        }
     }
 
     fileprivate func handleHostTool(name: String, argsJSON: String) -> String {
