@@ -94,7 +94,7 @@ struct KimiAgentView: View {
                             .foregroundStyle(.secondary)
                         if settings.enableDFlash {
                             Toggle("Override adaptive draft length", isOn: $fixedDraft)
-                            Text(fixedDraft ? "Fixed draft length up to 6 tokens." : "Adaptive draft length auto-tunes between 1 and 6 tokens.")
+                            Text(fixedDraft ? "Fixed draft length up to 6 tokens." : "Adaptive mode tries 1–6 draft tokens and pauses drafting when direct decoding is faster.")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
