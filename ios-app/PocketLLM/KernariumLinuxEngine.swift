@@ -1,6 +1,8 @@
 import Combine
 import Darwin
 import Foundation
+import Metal
+import MetalKit
 
 /// Small headless Linux 6.18 execution environment powered by `Kimi-syl/Kernarium`
 /// (`KRuntime_6_18_4K.framework`, Runtime API v65).
@@ -41,7 +43,8 @@ final class KernariumLinuxEngine: ObservableObject {
     @Published private(set) var state: VMState = .stopped
     @Published private(set) var installedImages: [URL] = []
     @Published var selectedImageName: String = ""
-    @Published var guestMemoryMB: Int = 128
+    /// Kernarium Runtime API v65 enforces `guest_memory_minimum_mib = 512` in 64 MiB steps.
+    @Published var guestMemoryMB: Int = 512
     @Published private(set) var isPullingImage = false
     @Published private(set) var pullStatus: String = ""
     @Published private(set) var consoleLog: String = ""
@@ -52,6 +55,7 @@ final class KernariumLinuxEngine: ObservableObject {
 
     private var dlHandle: UnsafeMutableRawPointer?
     private var api: UnsafePointer<pocket_kernarium_api>?
+    private var headlessMetalView: MTKView?
     private let vmQueue = DispatchQueue(label: "ai.pocketllm.kernarium.vm", qos: .utility)
     private let consoleLock = NSLock()
     private var consoleBuffer = ""
@@ -225,7 +229,48 @@ final class KernariumLinuxEngine: ObservableObject {
             }
         }
         let sessionRecURL = overlaysDir.appendingPathComponent("session-record.json")
-        let memMB = UInt32(max(64, min(512, guestMemoryMB)))
+        // Kernarium enforces `guest_memory_minimum_mib = 512` and `guest_memory_step_mib = 64`.
+        let clampedMB = max(512, min(2048, guestMemoryMB))
+        let memMB = UInt32(((clampedMB + 63) / 64) * 64)
+
+        // Ensure Mesa has a writable shader cache directory inside the iOS sandbox
+        // and selects the Zink Vulkan-on-Metal driver, matching KernariumApp.swift.
+        if let caches = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first {
+            let mesaCache = caches.appendingPathComponent("mesa_shader_cache", isDirectory: true)
+            try? FileManager.default.createDirectory(at: mesaCache, withIntermediateDirectories: true)
+            setenv("MESA_SHADER_CACHE_DIR", mesaCache.path, 0)
+            setenv("MESA_SHADER_CACHE_MAX_SIZE", "64M", 0)
+        }
+        #if targetEnvironment(simulator)
+        setenv("LIBGL_ALWAYS_SOFTWARE", "true", 0)
+        #else
+        setenv("MESA_LOADER_DRIVER_OVERRIDE", "zink", 0)
+        #endif
+
+        // `runtimeRun(view, boot)` rejects `view == nullptr` with `-1` (`-UML_EMULATOR_INVALID_ARGUMENT`).
+        // Allocate and retain a lightweight offscreen MTKView on the main thread while keeping GPU held idle.
+        let metalView: MTKView = {
+            if Thread.isMainThread {
+                let v = self.headlessMetalView ?? MTKView(
+                    frame: CGRect(x: 0, y: 0, width: 640, height: 480),
+                    device: MTLCreateSystemDefaultDevice()
+                )
+                v.isPaused = true
+                v.enableSetNeedsDisplay = true
+                self.headlessMetalView = v
+                return v
+            }
+            return DispatchQueue.main.sync {
+                let v = self.headlessMetalView ?? MTKView(
+                    frame: CGRect(x: 0, y: 0, width: 640, height: 480),
+                    device: MTLCreateSystemDefaultDevice()
+                )
+                v.isPaused = true
+                v.enableSetNeedsDisplay = true
+                self.headlessMetalView = v
+                return v
+            }
+        }()
 
         consoleLock.lock()
         consoleBuffer = ""
@@ -241,6 +286,8 @@ final class KernariumLinuxEngine: ObservableObject {
         api.pointee.set_console_output_callback?(kernariumConsoleTrampoline, ctxPtr)
         // Headless agent mode: hold GPU idle so no GPU memory competes with Qwen4.
         _ = api.pointee.set_gpu_hold?(1)
+        let viewPtr = Unmanaged.passUnretained(metalView).toOpaque()
+        appLog("kernarium: booting mem=\(memMB)MiB rootfs=\(rootfsURL.lastPathComponent)", source: "agent")
 
         vmQueue.async { [weak self] in
             guard let self, let api = self.api else { return }
@@ -259,14 +306,25 @@ final class KernariumLinuxEngine: ObservableObject {
                         req.overlay_path = ovlPtr
                         req.session_record_path = recPtr
                         req.use_jit = UInt32(POCKET_KERNARIUM_ENGINE_GADGETS)
-                        return api.pointee.run?(nil, &req) ?? -1
+                        return api.pointee.run?(viewPtr, &req) ?? -1
                     }
                 }
             }
+            let sessionNote: String = {
+                guard rc != 0,
+                      let data = try? Data(contentsOf: sessionRecURL),
+                      let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                      !text.isEmpty else {
+                    return ""
+                }
+                return " (\(text.prefix(180)))"
+            }()
             DispatchQueue.main.async {
                 self.state = rc == 0 ? .stopped : .error
                 if rc != 0 {
-                    self.lastError = "Kernarium Linux exited with status \(rc)."
+                    let msg = "Kernarium Linux exited with status \(rc)\(sessionNote)."
+                    self.lastError = msg
+                    appLog("kernarium: \(msg)", source: "agent")
                 }
             }
         }

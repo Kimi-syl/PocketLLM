@@ -227,10 +227,10 @@ struct KimiAgentView: View {
                             .foregroundStyle(linux.runtimeAvailable ? .primary : .secondary)
                     }
                     Picker("Guest RAM", selection: $linux.guestMemoryMB) {
-                        Text("64 MB").tag(64)
-                        Text("128 MB (8 GB iPad)").tag(128)
-                        Text("256 MB").tag(256)
-                        Text("512 MB").tag(512)
+                        Text("512 MB (Min · 8 GB iPad)").tag(512)
+                        Text("640 MB").tag(640)
+                        Text("768 MB").tag(768)
+                        Text("1024 MB").tag(1024)
                     }
                     .font(.caption)
 
