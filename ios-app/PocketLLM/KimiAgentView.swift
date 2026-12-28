@@ -78,8 +78,9 @@ struct KimiAgentView: View {
                     Toggle("Standalone PocketMoE (Experimental)", isOn: $standalone)
                     if standalone {
                         if let source = packStore.optimisedQwen4URL {
-                            if FileManager.default.fileExists(atPath: source.deletingPathExtension().appendingPathExtension("pmoe").path) {
-                                Text("Packed experts available. Reload shard 1 to use them with shard 2.")
+                            if source.pathExtension.lowercased() == "pmoe"
+                                || FileManager.default.fileExists(atPath: source.deletingPathExtension().appendingPathExtension("pmoe").path) {
+                                Text("Packed .pmoe experts active (1 sequential SSD read per miss). Reload shard 1 if you just packed.")
                                     .font(.caption)
                             } else {
                                 Button(packing ? "Packing and verifying…" : "Pack Qwen4 experts for faster reads") {

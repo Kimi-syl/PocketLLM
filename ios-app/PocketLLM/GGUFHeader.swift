@@ -35,9 +35,9 @@ enum GGUFHeader {
         }
     }
 
-    /// Detects split GGUF shard filenames (`<prefix>-00001-of-00002.gguf`).
+    /// Detects split GGUF / packed PMOE shard filenames (`<prefix>-00001-of-00002.gguf` or `.pmoe`).
     static func parseSplitShard(name: String) -> (prefix: String, index: Int, total: Int)? {
-        let pattern = "^(.+)-(\\d{5})-of-(\\d{5})\\.gguf$"
+        let pattern = "^(.+)-(\\d{5})-of-(\\d{5})\\.(gguf|pmoe)$"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: .caseInsensitive) else {
             return nil
         }
@@ -68,7 +68,16 @@ enum GGUFHeader {
         guard let head = try? handle.read(upToCount: limit), head.count > 24 else { return nil }
 
         var cursor = Reader(data: head)
-        guard let magic = try? cursor.string(4), magic == "GGUF" else { return nil }
+        guard let magic = try? cursor.string(4) else { return nil }
+        if magic == "PMOE" {
+            // Packed PocketMoE archives store an 8-byte magic + checksum in the
+            // first 4096-byte page, followed by the verbatim GGUF header at 4096.
+            guard head.count > 4096 + 24 else { return nil }
+            cursor.offset = 4096
+            guard let inner = try? cursor.string(4), inner == "GGUF" else { return nil }
+        } else if magic != "GGUF" {
+            return nil
+        }
         _ = try? cursor.uint32()                      // version
         // A bogus count would overflow the Int conversion below; real files are
         // far under this.

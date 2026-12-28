@@ -127,6 +127,7 @@ final class ModelStore: ObservableObject {
     enum Qwen4Optimised {
         static let repoId = "unsloth/Qwen4-35B-A3B-GGUF"
         static let shard1 = "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.gguf"
+        static let shard1Pmoe = "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.pmoe"
         static let shard2 = "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.gguf"
         static let dflashQ8 = "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf"
         static let dflashQ4 = "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"
@@ -135,13 +136,21 @@ final class ModelStore: ObservableObject {
     /// Always prefer original weights when both formats are installed.
     static func qwen4Continuation(for first: URL) -> URL? {
         let name = first.lastPathComponent
-        guard name.hasSuffix("-00001-of-00002.gguf") else { return nil }
-        let original = first.deletingLastPathComponent()
-            .appendingPathComponent(name.replacingOccurrences(of: "-00001-of-", with: "-00002-of-"))
+        guard name.hasSuffix("-00001-of-00002.gguf") || name.hasSuffix("-00001-of-00002.pmoe") else {
+            return nil
+        }
+        let stem = first.deletingPathExtension().lastPathComponent
+            .replacingOccurrences(of: "-00001-of-", with: "-00002-of-")
+        let dir = first.deletingLastPathComponent()
+        let original = dir.appendingPathComponent(stem).appendingPathExtension("gguf")
         if FileManager.default.fileExists(atPath: original.path) { return original }
         #if POCKETMOE_STANDALONE
-        for (ext, size) in [("ple3", 8_960_200_768), ("ple", 6_400_143_424)] {
-            let file = original.deletingPathExtension().appendingPathExtension(ext)
+        for (ext, size) in [
+            ("ple3", 8_960_200_768),
+            ("ple", 6_400_143_424),
+            ("ple1", 2_880_064_576),
+        ] {
+            let file = dir.appendingPathComponent(stem).appendingPathExtension(ext)
             if let attrs = try? file.resourceValues(forKeys: [.fileSizeKey]), attrs.fileSize == size {
                 return file
             }
@@ -150,13 +159,17 @@ final class ModelStore: ObservableObject {
         return nil
     }
 
-    /// URL of the installed optimised Qwen4 shard 1 if both parts are present on disk.
+    /// URL of the installed optimised Qwen4 shard 1 (.gguf or packed .pmoe) if both parts are present on disk.
     var optimisedQwen4URL: URL? {
         let folder = root.appendingPathComponent(Self.repoFolderName(Qwen4Optimised.repoId), isDirectory: true)
-        let s1 = folder.appendingPathComponent(Qwen4Optimised.shard1)
         let fm = FileManager.default
-        guard fm.fileExists(atPath: s1.path), Self.qwen4Continuation(for: s1) != nil else { return nil }
-        return s1
+        for rel in [Qwen4Optimised.shard1, Qwen4Optimised.shard1Pmoe] {
+            let s1 = folder.appendingPathComponent(rel)
+            if fm.fileExists(atPath: s1.path), Self.qwen4Continuation(for: s1) != nil {
+                return s1
+            }
+        }
+        return nil
     }
 
     var isOptimisedQwen4DFlashInstalled: Bool {
@@ -177,8 +190,13 @@ final class ModelStore: ObservableObject {
     func downloadOptimisedQwen4(includeDFlash: Bool = true, useLightDraft: Bool = false) {
         let folder = root.appendingPathComponent(Self.repoFolderName(Qwen4Optimised.repoId), isDirectory: true)
         let fm = FileManager.default
-        var desired = [Qwen4Optimised.shard1]
-        let continuation = Self.qwen4Continuation(for: folder.appendingPathComponent(Qwen4Optimised.shard1))
+        let s1Path = folder.appendingPathComponent(Qwen4Optimised.shard1)
+        let s1PmoePath = folder.appendingPathComponent(Qwen4Optimised.shard1Pmoe)
+        var desired: [String] = []
+        if !fm.fileExists(atPath: s1PmoePath.path) {
+            desired.append(Qwen4Optimised.shard1)
+        }
+        let continuation = Self.qwen4Continuation(for: fm.fileExists(atPath: s1PmoePath.path) ? s1PmoePath : s1Path)
         if continuation == nil || continuation?.pathExtension == "gguf" {
             desired.append(Qwen4Optimised.shard2)
         }
@@ -258,8 +276,30 @@ final class ModelStore: ObservableObject {
             return await importFolder(url)
         }
         let ext = url.pathExtension.lowercased()
+        if ["pmoe", "ple", "ple1", "ple3"].contains(ext) {
+            let destFolder: URL
+            let qwenFolder = root
+                .appendingPathComponent(Self.repoFolderName(Qwen4Optimised.repoId), isDirectory: true)
+                .appendingPathComponent("UD-IQ1_M", isDirectory: true)
+            if url.lastPathComponent.contains("Qwen4-35B-A3B-UD-IQ1_M"),
+               fileManager.fileExists(atPath: qwenFolder.path) {
+                destFolder = qwenFolder
+            } else {
+                destFolder = root
+            }
+            let destination = destFolder.appendingPathComponent(url.lastPathComponent)
+            if fileManager.fileExists(atPath: destination.path) {
+                return "\(url.lastPathComponent) already exists in \(destFolder.lastPathComponent)"
+            }
+            let failure = await performCopy(source: url, destination: destination, label: url.lastPathComponent)
+            if failure == nil {
+                notice = "imported \(url.lastPathComponent)"
+                refresh()
+            }
+            return failure
+        }
         guard ["gguf", "safetensors", "sft"].contains(ext) else {
-            return "not a .gguf/.safetensors file or an MLX model folder"
+            return "not a .gguf/.pmoe/.ple/.safetensors file or an MLX model folder"
         }
         // A diffusion weight is half of a model, so it is filed into a folder of
         // its own and remembered as an image repo; that is what lets the bundle
@@ -517,17 +557,19 @@ final class ModelStore: ObservableObject {
         let bundleFolders = Set((foundBundles + foundIncomplete).map {
             $0.folder.standardizedFileURL.path
         })
-        // Collect all GGUF files first so split-shard models (e.g. Qwen4-35B-A3B
-        // `-00001-of-00002.gguf` + `-00002-of-00002.gguf`) show only shard 1 with
-        // the combined total size, instead of listing shard 2 as a broken model.
+        // Collect all GGUF and standalone packed PMOE files so split-shard models
+        // show only shard 1 with the combined total size, and standalone `.pmoe`
+        // archives work even when the original shard 1 `.gguf` has been removed.
         var ggufEntries: [(url: URL, size: Int64)] = []
+        var ggufStems: Set<String> = []
         if let enumerator = fileManager.enumerator(
             at: root,
             includingPropertiesForKeys: [.isRegularFileKey, .fileSizeKey],
             options: [.skipsHiddenFiles])
         {
             for case let url as URL in enumerator {
-                guard url.pathExtension.lowercased() == "gguf" else { continue }
+                let ext = url.pathExtension.lowercased()
+                guard ext == "gguf" || ext == "pmoe" else { continue }
                 let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
                 guard values?.isRegularFile == true else { continue }
                 let parent = url.deletingLastPathComponent().standardizedFileURL.path
@@ -535,8 +577,17 @@ final class ModelStore: ObservableObject {
                 let lower = url.lastPathComponent.lowercased()
                 if lower.contains("mmproj") || lower.contains("projector")
                     || lower.contains("dflash") || lower.contains("dspark") { continue }
+                if ext == "gguf" {
+                    ggufStems.insert(url.deletingPathExtension().standardizedFileURL.path)
+                }
                 ggufEntries.append((url, Int64(values?.fileSize ?? 0)))
             }
+        }
+        // When both `foo.gguf` and `foo.pmoe` exist side by side, keep only the
+        // `.gguf` row (PocketMoEEngine automatically prefers the sibling `.pmoe`).
+        ggufEntries.removeAll { item in
+            item.url.pathExtension.lowercased() == "pmoe"
+                && ggufStems.contains(item.url.deletingPathExtension().standardizedFileURL.path)
         }
         var splitTotals: [String: Int64] = [:]
         for item in ggufEntries {

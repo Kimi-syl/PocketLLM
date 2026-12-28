@@ -147,8 +147,9 @@ final class LocalEngine: ObservableObject {
         let header = GGUFHeader.read(url)
         let dflashURL = settings.enableDFlash ? Self.companionDFlash(for: url) : nil
         #if POCKETMOE_STANDALONE
+        let isPackedPmoe = url.pathExtension.lowercased() == "pmoe"
         let compactOnly = ModelStore.qwen4Continuation(for: url).map { $0.pathExtension != "gguf" } ?? false
-        if compactOnly || (PocketMoEEngine.requested && header?.architecture == "qwen4exp" &&
+        if isPackedPmoe || compactOnly || (PocketMoEEngine.requested && header?.architecture == "qwen4exp" &&
            Self.companionMmproj(for: url) == nil) {
             context = nil
             do {
@@ -167,7 +168,8 @@ final class LocalEngine: ObservableObject {
                 activeThreads = 0
                 activeLazyMode = false
                 lastCachedTokens = 0
-                state = "\(loadedModelName) · PocketMoE Metal · ctx \(engine.capacity) · greedy"
+                let packedTag = engine.isPacked ? " · Packed .pmoe" : ""
+                state = "\(loadedModelName) · PocketMoE Metal\(packedTag) · ctx \(engine.capacity) · greedy"
             } catch {
                 releaseSecurityScope()
                 state = "PocketMoE load failed: \(error.localizedDescription)"

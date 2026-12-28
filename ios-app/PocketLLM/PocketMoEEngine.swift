@@ -10,6 +10,7 @@ final class PocketMoEEngine {
     let capacity: Int
     let cacheMiB: Int
     let draftName: String?
+    let isPacked: Bool
 
     static var requested: Bool {
         UserDefaults.standard.bool(forKey: "settings.standalonePocketMoE")
@@ -38,21 +39,24 @@ final class PocketMoEEngine {
 
     init(url: URL, draft: URL?, context: Int, cacheMiB: Int, draftMax: Int) throws {
         let filename = url.lastPathComponent
-        guard filename.hasSuffix("-00001-of-00002.gguf") else {
+        let isDirectPmoe = filename.hasSuffix("-00001-of-00002.pmoe")
+        guard filename.hasSuffix("-00001-of-00002.gguf") || isDirectPmoe else {
             throw NSError(domain: "PocketMoE", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "Select Qwen4 GGUF shard 1 of 2."])
+                          userInfo: [NSLocalizedDescriptionKey: "Select Qwen4 shard 1 (.gguf or packed .pmoe)."])
         }
         guard let second = ModelStore.qwen4Continuation(for: url) else {
             throw NSError(domain: "PocketMoE", code: 3,
-                userInfo: [NSLocalizedDescriptionKey: "Missing or incomplete Qwen4 shard 2. Place the GGUF or compact PLE file beside shard 1."])
+                userInfo: [NSLocalizedDescriptionKey: "Missing or incomplete Qwen4 shard 2. Place the GGUF or compact PLE (.ple1/.ple/.ple3) file beside shard 1."])
         }
-        appLog("Qwen4 continuation \(second.lastPathComponent)", source: "PocketMoE")
         let packed = url.deletingPathExtension().appendingPathExtension("pmoe")
-        let file = FileManager.default.fileExists(atPath: packed.path) ? packed : url
+        let file = isDirectPmoe ? url : (FileManager.default.fileExists(atPath: packed.path) ? packed : url)
+        self.isPacked = file.pathExtension.lowercased() == "pmoe"
+        appLog("Qwen4 shard1=\(file.lastPathComponent) continuation=\(second.lastPathComponent)", source: "PocketMoE")
+        let stateKey = url.deletingPathExtension().lastPathComponent + ".gguf"
         let state = try FileManager.default.url(for: .applicationSupportDirectory,
             in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("PocketMoE", isDirectory: true)
-            .appendingPathComponent(filename, isDirectory: true)
+            .appendingPathComponent(stateKey, isDirectory: true)
         try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
         var excluded = URLResourceValues()
         excluded.isExcludedFromBackup = true
