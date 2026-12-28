@@ -222,7 +222,9 @@ struct ModelsView: View {
         } header: {
             Text("Recommended for iPad Air M2")
         } footer: {
-            Text("Downloads both UD-IQ1_M GGUF shards and companion DFlash2 drafter from unsloth/Qwen4-35B-A3B-GGUF and applies the 96k Q4_0 KV + PocketMoE preset automatically.")
+            Text(compact
+                ? "Using the compact embedding file with shard 1. This requires the standalone text engine. Restore the original second GGUF to use the original IQ4_NL embeddings."
+                : "Downloads the two UD-IQ1_M shards and optional DFlash2 drafter from unsloth/Qwen4-35B-A3B-GGUF. The 96k preset sets the context limit.")
                 .font(.footnote)
         }
     }

@@ -84,7 +84,7 @@ struct KimiAgentView: View {
                                     }
                                 }
                                 .disabled(packing)
-                                Text("Uses about 11 GB of additional storage. Both original shards stay on this iPad.")
+                                Text("Optional. Uses about 11 GB of extra storage and keeps the source files. Skip packing if storage is low.")
                                     .font(.caption2)
                                 if !packStatus.isEmpty { Text(packStatus).font(.caption) }
                             }
