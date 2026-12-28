@@ -196,9 +196,11 @@ final class StorageInspector: ObservableObject {
 
         let mesaDir = caches.appendingPathComponent("mesa_shader_cache", isDirectory: true)
         let photosDir = docs.appendingPathComponent("Photos", isDirectory: true)
+        let visionTempFiles = findVisionTempPhotos(in: photosDir)
+        let visionTempStats = filesSize(visionTempFiles)
         let tmpDir = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         let urlCacheBytes = Int64(URLCache.shared.currentDiskUsage)
-        let shaderTempRaw = addStats(addStats(dirSize(mesaDir), dirSize(photosDir)), dirSize(tmpDir))
+        let shaderTempRaw = addStats(addStats(dirSize(mesaDir), visionTempStats), dirSize(tmpDir))
         let shaderTempStats = (bytes: shaderTempRaw.bytes + urlCacheBytes, count: shaderTempRaw.count)
 
         let phononDir = appSupport.appendingPathComponent("PhononTTS", isDirectory: true)
@@ -228,10 +230,14 @@ final class StorageInspector: ObservableObject {
         )
         let phononAll = dirSize(phononDir)
         let phononBaseBytes = max(0, phononAll.bytes - coreMLStats.bytes)
-        let galleryStats = addStats(
+        let galleryRaw = addStats(
             dirSize(docs.appendingPathComponent("Gallery", isDirectory: true)),
             dirSize(docs.appendingPathComponent("Images", isDirectory: true))
         )
+        let photosAll = dirSize(photosDir)
+        let userPhotosBytes = max(0, photosAll.bytes - visionTempStats.bytes)
+        let userPhotosCount = max(0, photosAll.count - visionTempStats.count)
+        let galleryStats = (bytes: galleryRaw.bytes + userPhotosBytes, count: galleryRaw.count + userPhotosCount)
 
         let dataCategories: [CategoryEntry] = [
             CategoryEntry(id: "models", title: "LLM & Image Models", subtitle: "Documents/Models (GGUF, .pmoe, .ple1, MLX)", bytes: modelsCleanBytes, itemCount: modelsAll.count),
@@ -239,7 +245,7 @@ final class StorageInspector: ObservableObject {
             CategoryEntry(id: "linux", title: "Linux Images & Overlays", subtitle: "Documents/LinuxImages + LinuxOverlays", bytes: linuxStats.bytes, itemCount: linuxStats.count),
             CategoryEntry(id: "phonon", title: "Phonon TTS Bundles", subtitle: "Application Support/PhononTTS (excluding compiled cache)", bytes: phononBaseBytes, itemCount: phononAll.count),
             CategoryEntry(id: "agent", title: "Agent Workspace & History DB", subtitle: "Documents/AgentWorkspace + KimiHarnessData", bytes: agentStats.bytes, itemCount: agentStats.count),
-            CategoryEntry(id: "gallery", title: "Generated Images", subtitle: "Documents/Gallery", bytes: galleryStats.bytes, itemCount: galleryStats.count),
+            CategoryEntry(id: "gallery", title: "Generated Images & Chat Photos", subtitle: "Documents/Gallery + Documents/Photos", bytes: galleryStats.bytes, itemCount: galleryStats.count),
         ].filter { $0.bytes > 0 || $0.id == "models" }
 
         // 3. List largest model files/subfolders inside Documents/Models for quick inspection.
@@ -289,12 +295,16 @@ final class StorageInspector: ObservableObject {
 
         case .shaderAndTempCache:
             var freed: Int64 = 0
-            for dir in [
-                caches.appendingPathComponent("mesa_shader_cache", isDirectory: true),
-                docs.appendingPathComponent("Photos", isDirectory: true),
-            ] {
-                let sz = dirSize(dir).bytes
-                if (try? fm.removeItem(at: dir)) != nil {
+            let mesaDir = caches.appendingPathComponent("mesa_shader_cache", isDirectory: true)
+            let mesaSize = dirSize(mesaDir).bytes
+            if (try? fm.removeItem(at: mesaDir)) != nil {
+                freed += mesaSize
+            }
+            // Only remove temporary `vision-*` resized copies, preserving user-attached chat photos.
+            let photosDir = docs.appendingPathComponent("Photos", isDirectory: true)
+            for tempPhoto in findVisionTempPhotos(in: photosDir) {
+                let sz = fileSize(tempPhoto)
+                if (try? fm.removeItem(at: tempPhoto)) != nil {
                     freed += sz
                 }
             }
@@ -322,6 +332,14 @@ final class StorageInspector: ObservableObject {
             }
             return freed
         }
+    }
+
+    private nonisolated static func findVisionTempPhotos(in root: URL) -> [URL] {
+        let fm = FileManager.default
+        guard let items = try? fm.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isRegularFileKey]) else {
+            return []
+        }
+        return items.filter { $0.lastPathComponent.lowercased().hasPrefix("vision-") }
     }
 
     private nonisolated static func findIncompleteDownloadFiles(in root: URL) -> [URL] {

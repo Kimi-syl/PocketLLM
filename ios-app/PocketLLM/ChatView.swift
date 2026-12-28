@@ -521,15 +521,13 @@ struct ChatView: View {
                             toolTraces[assistantId] = list
                         }
                     },
-                    onComplete: { result in
+                    onComplete: { outcome in
                         busy = false
-                        switch result {
-                        case .success(let finalText):
-                            if idx < messages.count && messages[idx].id == assistantId, !finalText.isEmpty {
-                                messages[idx].content = finalText
-                            }
-                        case .failure(let err):
-                            self.error = err.localizedDescription
+                        if idx < messages.count && messages[idx].id == assistantId, !outcome.finalText.isEmpty {
+                            messages[idx].content = outcome.finalText
+                        }
+                        if let errMsg = outcome.errorMessage, !errMsg.isEmpty {
+                            self.error = errMsg
                         }
                     }
                 )
