@@ -10,6 +10,10 @@ struct KimiAgentView: View {
     #if POCKETMOE_STANDALONE
     @AppStorage("settings.standalonePocketMoE") private var standalone = false
     @AppStorage("settings.fixedPocketDraft") private var fixedDraft = false
+    @ObservedObject private var packStore = ModelStore.shared
+    @State private var packing = false
+    @State private var replaceAfterPack = true
+    @State private var packStatus = ""
     #endif
     @ObservedObject private var agent = KimiAgentEngine.shared
     @ObservedObject private var local = LocalEngine.shared
@@ -74,12 +78,39 @@ struct KimiAgentView: View {
                     #if POCKETMOE_STANDALONE
                     Toggle("Standalone PocketMoE (Experimental)", isOn: $standalone)
                     if standalone {
+                        if let source = packStore.optimisedQwen4URL {
+                            if source.pathExtension.lowercased() == "pmoe"
+                                || FileManager.default.fileExists(atPath: source.deletingPathExtension().appendingPathExtension("pmoe").path) {
+                                Text("Packed .pmoe experts active (1 sequential SSD read per miss). Reload shard 1 if you just packed.")
+                                    .font(.caption)
+                            } else {
+                                Toggle("Replace Shard 1 .gguf after verified pack", isOn: $replaceAfterPack)
+                                    .font(.caption)
+                                Button(packing ? "Packing and verifying…" : "Pack Qwen4 experts → .pmoe") {
+                                    packing = true
+                                    packStatus = "Keep the app open while packing."
+                                    let replace = replaceAfterPack
+                                    DispatchQueue.global(qos: .utility).async {
+                                        let result = PocketMoEEngine.packExperts(source, replaceOriginal: replace)
+                                        DispatchQueue.main.async {
+                                            packStatus = result
+                                            packing = false
+                                            packStore.refresh()
+                                        }
+                                    }
+                                }
+                                .disabled(packing)
+                                Text("Temporarily needs ~11 GB free during packing. With Replace ON, removes the duplicate .gguf after bit-exact verification.")
+                                    .font(.caption2)
+                                if !packStatus.isEmpty { Text(packStatus).font(.caption) }
+                            }
+                        }
                         Text("Reload a two-shard Qwen4 text model to run the standalone Rust + Metal engine with batched DFlash2 and disk-backed epoch checkpoints. Vision models stay on llama.cpp.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)
                         if settings.enableDFlash {
                             Toggle("Override adaptive draft length", isOn: $fixedDraft)
-                            Text(fixedDraft ? "Fixed draft length up to 6 tokens." : "Adaptive draft length auto-tunes between 1 and 6 tokens.")
+                            Text(fixedDraft ? "Fixed draft length up to 6 tokens." : "Adaptive mode tries 1–6 draft tokens and pauses drafting when direct decoding is faster.")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }

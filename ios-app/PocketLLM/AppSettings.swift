@@ -36,7 +36,8 @@ final class AppSettings: ObservableObject {
         (512, "512 MB"),
         (1024, "1 GB"),
         (1536, "1.5 GB (8 GB iPad)"),
-        (2048, "2 GB (12–16 GB)"),
+        (2048, "2 GB (8–12 GB iPad)"),
+        (2560, "2.5 GB (8 GB iPad Max)"),
     ]
 
     @Published var contextSize: Int
@@ -107,18 +108,18 @@ final class AppSettings: ObservableObject {
     }
 
     /// One-tap profile tuned for Qwen4-35B-A3B on an 8 GB iPad Air M2:
-    /// 96k context with Q4_0 KV + indexer (~675 MB), PocketMoE 1.5 GB GPU cache
-    /// + 30% concurrent CPU miss share on 6 threads (2 spare cores for Metal),
-    /// DFlash speculative decoding (draft_max=3 for MoE fanout optimum),
-    /// lazy mmap PLE on CPU, MTP off, and 70% soft auto-compact threshold.
+    /// 96k context with Q4_0 KV + indexer (~675 MB), Auto PocketMoE cache
+    /// (up to 2.5 GB from free RAM), Metal-only MoE (no un-repacked CPU stall),
+    /// DFlash speculative decoding (draft_max=3), lazy mmap PLE on CPU, MTP off,
+    /// and 70% soft auto-compact threshold.
     func applyQwen4iPadSafePreset() {
         contextSize = 98304
         kvCacheType = 2
         autoCompactPct = 70
         lazyMode = true
         pleOnCpu = true
-        moeCacheMB = 1536
-        moeCacheCpuShare = 0.30
+        moeCacheMB = -1
+        moeCacheCpuShare = 0.0
         enableDFlash = true
         draftMax = 3
         loadMtp = false

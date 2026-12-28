@@ -10,6 +10,7 @@ final class PocketMoEEngine {
     let capacity: Int
     let cacheMiB: Int
     let draftName: String?
+    let isPacked: Bool
 
     static var requested: Bool {
         UserDefaults.standard.bool(forKey: "settings.standalonePocketMoE")
@@ -21,20 +22,84 @@ final class PocketMoEEngine {
         ])
     }
 
+    static func packExperts(_ source: URL, replaceOriginal: Bool = false) -> String {
+        let destination = source.deletingPathExtension().appendingPathExtension("pmoe")
+        do {
+            let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            let volume = try source.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            if let free = volume.volumeAvailableCapacityForImportantUsage, free < Int64(size) + 536_870_912 {
+                return "Free at least \(ByteCountFormatter.string(fromByteCount: Int64(size) + 536_870_912, countStyle: .file)) before packing."
+            }
+        } catch { return error.localizedDescription }
+        guard pmoe_pack(source.path, destination.path) == PMOE_OK else {
+            return Self.error().localizedDescription
+        }
+        if replaceOriginal {
+            guard pmoe_compare(source.path, destination.path) == PMOE_OK else {
+                return "Packed, but comparison failed; kept original GGUF. \(Self.error().localizedDescription)"
+            }
+            do {
+                try FileManager.default.removeItem(at: source)
+                return "Verified .pmoe and removed duplicate shard 1 GGUF. Reload to use packed experts."
+            } catch {
+                return "Verified .pmoe, but could not remove original GGUF: \(error.localizedDescription)"
+            }
+        }
+        return "Verified. Reload shard 1 to use packed experts."
+    }
+
+    static func compactPLE(_ second: URL, bits: UInt32 = 1, removeSource: Bool = true) -> Result<URL, Error> {
+        let ext = bits == 1 ? "ple1" : (bits == 3 ? "ple3" : "ple")
+        let destination = second.deletingPathExtension().appendingPathExtension(ext)
+        let needed: Int64 = bits == 1 ? 3_200_000_000 : (bits == 3 ? 9_400_000_000 : 6_800_000_000)
+        do {
+            let volume = try second.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            if let free = volume.volumeAvailableCapacityForImportantUsage, free < needed {
+                let req = ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)
+                return .failure(NSError(domain: "PocketMoE", code: 4, userInfo: [
+                    NSLocalizedDescriptionKey: "Free at least \(req) of temporary space to compact shard 2 into .\(ext)."
+                ]))
+            }
+        } catch {
+            return .failure(error)
+        }
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try? FileManager.default.removeItem(at: destination)
+        }
+        guard pmoe_compact_ple(second.path, destination.path, bits) == PMOE_OK else {
+            return .failure(Self.error())
+        }
+        guard FileManager.default.fileExists(atPath: destination.path) else {
+            return .failure(NSError(domain: "PocketMoE", code: 5, userInfo: [
+                NSLocalizedDescriptionKey: "Compact .\(ext) file missing after conversion."
+            ]))
+        }
+        if removeSource {
+            try? FileManager.default.removeItem(at: second)
+        }
+        return .success(destination)
+    }
+
     init(url: URL, draft: URL?, context: Int, cacheMiB: Int, draftMax: Int) throws {
         let filename = url.lastPathComponent
-        guard filename.hasSuffix("-00001-of-00002.gguf") else {
+        let isDirectPmoe = filename.hasSuffix("-00001-of-00002.pmoe")
+        guard filename.hasSuffix("-00001-of-00002.gguf") || isDirectPmoe else {
             throw NSError(domain: "PocketMoE", code: 2,
-                          userInfo: [NSLocalizedDescriptionKey: "Select Qwen4 GGUF shard 1 of 2."])
+                          userInfo: [NSLocalizedDescriptionKey: "Select Qwen4 shard 1 (.gguf or packed .pmoe)."])
         }
-        let second = url.deletingLastPathComponent()
-            .appendingPathComponent(filename.replacingOccurrences(of: "-00001-of-", with: "-00002-of-"))
+        guard let second = ModelStore.qwen4Continuation(for: url) else {
+            throw NSError(domain: "PocketMoE", code: 3,
+                userInfo: [NSLocalizedDescriptionKey: "Missing or incomplete Qwen4 shard 2. Place the GGUF or compact PLE (.ple1/.ple/.ple3) file beside shard 1."])
+        }
         let packed = url.deletingPathExtension().appendingPathExtension("pmoe")
-        let file = FileManager.default.fileExists(atPath: packed.path) ? packed : url
+        let file = isDirectPmoe ? url : (FileManager.default.fileExists(atPath: packed.path) ? packed : url)
+        self.isPacked = file.pathExtension.lowercased() == "pmoe"
+        appLog("Qwen4 shard1=\(file.lastPathComponent) continuation=\(second.lastPathComponent)", source: "PocketMoE")
+        let stateKey = url.deletingPathExtension().lastPathComponent + ".gguf"
         let state = try FileManager.default.url(for: .applicationSupportDirectory,
             in: .userDomainMask, appropriateFor: nil, create: true)
             .appendingPathComponent("PocketMoE", isDirectory: true)
-            .appendingPathComponent(filename, isDirectory: true)
+            .appendingPathComponent(stateKey, isDirectory: true)
         try FileManager.default.createDirectory(at: state, withIntermediateDirectories: true)
         var excluded = URLResourceValues()
         excluded.isExcludedFromBackup = true
@@ -45,7 +110,7 @@ final class PocketMoEEngine {
             self.cacheMiB = cacheMiB
         } else {
             let freeMB = Int(os_proc_available_memory() / (1024 * 1024))
-            self.cacheMiB = min(2560, max(512, freeMB - 1400))
+            self.cacheMiB = min(2560, max(512, freeMB - 2000))
         }
         self.draftName = draft?.lastPathComponent
         let firstPath = strdup(file.path)
@@ -148,7 +213,8 @@ final class PocketMoEEngine {
                     appLog("layer=\(layer) total_us=\(row.total_us) io_us=\(row.read_us) metal_us=\(row.metal_us) hits=\(row.hits)/\(row.requests) prefetch_hits=\(row.prefetch_hits)/\(row.prefetched) free_bytes=\(row.free_bytes)", source: "PocketMoE")
                 }
             }
-            appLog("epoch=\(stats.epoch) cached=\(stats.cached) tokens=\(stats.generated) accepted=\(stats.accepted)/\(stats.proposed) decode_us=\(stats.decode_us)", source: "PocketMoE")
+            let rate = stats.decode_us > 0 ? Double(stats.generated) * 1_000_000 / Double(stats.decode_us) : 0
+            appLog("epoch=\(stats.epoch) cached=\(stats.cached) tokens=\(stats.generated) accepted=\(stats.accepted)/\(stats.proposed) decode_us=\(stats.decode_us) decode_tok_s=\(String(format: "%.2f", rate))", source: "PocketMoE")
         }
         let snapshot = stats
         DispatchQueue.main.async { LocalEngine.shared.publishPocketStats(snapshot) }
