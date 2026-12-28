@@ -33,6 +33,7 @@ final class MLXEngine: ObservableObject {
     @Published var lastTokenCount: Int = 0
 
     private var container: ModelContainer?
+    private var loadedModelName: String = "MLX Model"
     private let stopFlag = StopFlag()
 
     var isReady: Bool { container != nil }
@@ -75,6 +76,7 @@ final class MLXEngine: ObservableObject {
                 using: LocalTokenizerLoader()
             )
             container = loaded
+            loadedModelName = directory.lastPathComponent
             // MLX keeps a buffer cache for reuse between runs; a phone has far
             // less headroom than a Mac, so cap it rather than let it grow.
             GPU.set(cacheLimit: 256 * 1024 * 1024)
@@ -105,6 +107,15 @@ final class MLXEngine: ObservableObject {
             }
         }
         let flag = stopFlag
+        let modelLabel = loadedModelName
+
+        PocketLiveActivityManager.shared.startModelRun(
+            engineKind: "MLX",
+            targetTab: "chat",
+            modelName: modelLabel,
+            metricPrimary: "Prefill…",
+            detail: "Apple MLX GPU"
+        )
 
         Task.detached(priority: .userInitiated) {
             do {
@@ -146,6 +157,14 @@ final class MLXEngine: ObservableObject {
                         tokenCount += 1
                         let now = DispatchTime.now()
                         if firstTokenAt == nil { firstTokenAt = now }
+                        let elapsed = Double(now.uptimeNanoseconds - (firstTokenAt ?? now).uptimeNanoseconds) / 1_000_000_000
+                        let liveRate = elapsed > 0.05 ? Double(tokenCount) / elapsed : 0
+                        PocketLiveActivityManager.shared.updateModelRun(
+                            modelName: modelLabel,
+                            metricPrimary: String(format: "%.1f tok/s", liveRate),
+                            metricSecondary: "\(tokenCount) tok · \(PocketLiveActivityManager.freeMemoryMB()) MB free",
+                            detail: "MLX GPU"
+                        )
                         detokenizer.append(token: token)
                         if let piece = detokenizer.next(), !piece.isEmpty {
                             DispatchQueue.main.async { onToken(piece) }
@@ -162,6 +181,13 @@ final class MLXEngine: ObservableObject {
                         Double(ended.uptimeNanoseconds - $0.uptimeNanoseconds) / 1_000_000_000
                     } ?? 0
                     let rate = decodeWindow > 0 ? Double(tokenCount) / decodeWindow : 0
+                    PocketLiveActivityManager.shared.endModelRun(
+                        status: "completed",
+                        modelName: modelLabel,
+                        metricPrimary: String(format: "%.1f tok/s", rate),
+                        metricSecondary: "\(tokenCount) tok · \(PocketLiveActivityManager.freeMemoryMB()) MB free",
+                        detail: String(format: "TTFT %.2fs", ttft)
+                    )
                     DispatchQueue.main.async {
                         self.lastTTFT = ttft
                         self.lastTokensPerSecond = rate
@@ -174,6 +200,13 @@ final class MLXEngine: ObservableObject {
                 try await container.perform(action)
                 DispatchQueue.main.async { done() }
             } catch {
+                PocketLiveActivityManager.shared.endModelRun(
+                    status: "failed",
+                    modelName: modelLabel,
+                    metricPrimary: "Failed",
+                    metricSecondary: "\(PocketLiveActivityManager.freeMemoryMB()) MB free",
+                    detail: error.localizedDescription
+                )
                 DispatchQueue.main.async {
                     self.setState("generation failed: \(error.localizedDescription)")
                     done()

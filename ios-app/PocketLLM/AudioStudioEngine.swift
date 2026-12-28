@@ -3,6 +3,7 @@ import Foundation
 import MLX
 import MLXAudioCore
 import MLXAudioTTS
+import MLXRandom
 
 /// Long-form studio audio generator for the dedicated **Audio** tab.
 ///
@@ -180,6 +181,12 @@ final class AudioStudioEngine: NSObject, ObservableObject, AVAudioPlayerDelegate
     }
     @Published var customRepoId: String = ""
     @Published var useCustomRepo: Bool = false
+    /// Fixed PRNG seed applied to every chunk in a long-audio job so voice timbre stays consistent.
+    @Published var useFixedSeed: Bool = true
+    @Published var seedText: String = "42"
+    /// Caches one speaker embedding across all chunks (reusing a profile's embedding once, or
+    /// locking Chunk 1's narrator voice on cloning-capable models when no profile is selected).
+    @Published var lockNarratorVoice: Bool = true
 
     @Published private(set) var loadState: LoadState = .unloaded
     @Published private(set) var isGenerating: Bool = false
@@ -309,6 +316,10 @@ final class AudioStudioEngine: NSObject, ObservableObject, AVAudioPlayerDelegate
         }
     }
 
+    func randomizeSeed() {
+        seedText = String(UInt64.random(in: 1...999_999))
+    }
+
     // MARK: - Long Audio Generation
 
     func generateLongAudio(
@@ -335,13 +346,32 @@ final class AudioStudioEngine: NSObject, ObservableObject, AVAudioPlayerDelegate
         totalChunks = chunks.count
         generatedSeconds = 0
 
+        let jobSeed: UInt64 = {
+            if useFixedSeed, let parsed = UInt64(seedText.trimmingCharacters(in: .whitespacesAndNewlines)), parsed > 0 {
+                return parsed
+            }
+            return UInt64.random(in: 1...999_999)
+        }()
+        let shouldLockNarrator = lockNarratorVoice
+
         let cleanTitle = Self.sanitizedFilename(title)
         let stamp = Self.timestampString()
         let outFilename = cleanTitle.isEmpty ? "audio-\(stamp).wav" : "\(cleanTitle)-\(stamp).wav"
         let outURL = outputDir.appendingPathComponent(outFilename)
         let option = selectedOption
+        let modelDisplayName = useCustomRepo ? effectiveRepoId : option.title
         let cloneClipURL = cloneProfile.map { VoiceCloneEngine.shared.clipURL(for: $0) }
         let cloneRefText = cloneProfile?.refText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        PocketLiveActivityManager.shared.startModelRun(
+            engineKind: "Audio",
+            targetTab: "audio",
+            modelName: modelDisplayName,
+            metricPrimary: "0/\(chunks.count)",
+            metricSecondary: "seed \(jobSeed)",
+            progress: 0,
+            detail: "Preparing speaker embedding…"
+        )
 
         generationTask = Task { [weak self] in
             guard let self else { return }
@@ -350,6 +380,13 @@ final class AudioStudioEngine: NSObject, ObservableObject, AVAudioPlayerDelegate
             }
             guard !Task.isCancelled, let model = self.loadedModel else {
                 self.isGenerating = false
+                PocketLiveActivityManager.shared.endModelRun(
+                    status: "failed",
+                    modelName: modelDisplayName,
+                    metricPrimary: "Failed",
+                    metricSecondary: "\(PocketLiveActivityManager.freeMemoryMB()) MB free",
+                    detail: self.lastError ?? "Model not loaded"
+                )
                 return
             }
 
@@ -360,49 +397,129 @@ final class AudioStudioEngine: NSObject, ObservableObject, AVAudioPlayerDelegate
             } catch {
                 self.isGenerating = false
                 self.lastError = "Could not create output WAV: \(error.localizedDescription)"
+                PocketLiveActivityManager.shared.endModelRun(
+                    status: "failed",
+                    modelName: modelDisplayName,
+                    metricPrimary: "Failed",
+                    metricSecondary: "\(PocketLiveActivityManager.freeMemoryMB()) MB free",
+                    detail: error.localizedDescription
+                )
                 return
             }
 
             let startedAll = CFAbsoluteTimeGetCurrent()
             var writtenChunks = 0
             var totalSamplesWritten: Int = 0
+            let langArg: String? = (option.supportsMultilingual || self.useCustomRepo) ? language : nil
+
+            // Cache ONE speaker embedding / decoded reference clip before the chunk loop.
+            var cachedRefSamples: [Float]?
+            var cachedRefText: String? = (cloneRefText?.isEmpty == false) ? cloneRefText : nil
+            var cachedQwenConditioning: Qwen3TTSModel.Qwen3TTSReferenceConditioning?
+            var speakerCachedLabel = ""
 
             do {
+                if let clipURL = cloneClipURL {
+                    self.statusMessage = "Caching speaker embedding (seed \(jobSeed))…"
+                    let (_, refArr) = try loadAudioArray(from: clipURL, sampleRate: sampleRate)
+                    let maxRefSamples = sampleRate * 12
+                    let rawSamples = refArr.asArray(Float.self)
+                    cachedRefSamples = rawSamples.count > maxRefSamples
+                        ? Array(rawSamples.prefix(maxRefSamples))
+                        : rawSamples
+
+                    if let qwenModel = model as? Qwen3TTSModel,
+                       let refSamples = cachedRefSamples,
+                       let refTextVal = cachedRefText, !refTextVal.isEmpty {
+                        let cond = try qwenModel.prepareReferenceConditioning(
+                            refAudio: MLXArray(refSamples),
+                            refText: refTextVal,
+                            language: langArg
+                        )
+                        eval([cond.speakerEmbedding, cond.referenceSpeechCodes, cond.referenceTextTokenIDs].compactMap { $0 })
+                        cachedQwenConditioning = cond
+                        speakerCachedLabel = " · cached speaker emb"
+                    } else {
+                        speakerCachedLabel = " · cached ref audio"
+                    }
+                }
+
                 for (idx, chunk) in chunks.enumerated() {
                     if Task.isCancelled { break }
                     self.currentChunkIndex = idx + 1
+                    let frac = Double(idx) / Double(max(1, chunks.count))
                     self.statusMessage = String(
-                        format: "Chunk %d/%d · %.1fs generated…",
-                        idx + 1, chunks.count, self.generatedSeconds
+                        format: "Chunk %d/%d · %.1fs · seed %llu%@",
+                        idx + 1, chunks.count, self.generatedSeconds, jobSeed, speakerCachedLabel
+                    )
+                    PocketLiveActivityManager.shared.updateModelRun(
+                        modelName: modelDisplayName,
+                        metricPrimary: "Chunk \(idx + 1)/\(chunks.count)",
+                        metricSecondary: String(format: "%.1fs · %d MB free", self.generatedSeconds, PocketLiveActivityManager.freeMemoryMB()),
+                        progress: frac,
+                        detail: "seed \(jobSeed)\(speakerCachedLabel)",
+                        force: true
                     )
 
-                    // Reload a fresh MLXArray per chunk because `refAudio` is `sending`.
-                    let refAudio: MLXArray? = try cloneClipURL.map { clipURL in
-                        let (_, arr) = try loadAudioArray(from: clipURL, sampleRate: sampleRate)
-                        return arr
+                    // Apply the same fixed job seed before every chunk for consistent voice timbre.
+                    MLXRandom.seed(jobSeed)
+
+                    let output: MLXArray
+                    if let qwenModel = model as? Qwen3TTSModel, let cachedCond = cachedQwenConditioning {
+                        output = try await qwenModel.generate(
+                            text: chunk.text,
+                            conditioning: cachedCond,
+                            generationParameters: qwenModel.defaultGenerationParameters
+                        )
+                    } else {
+                        let refAudio: MLXArray? = cachedRefSamples.map { MLXArray($0) }
+                        let voiceArg: String? = {
+                            if refAudio != nil { return nil }
+                            guard let v = voiceArgument?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else {
+                                return nil
+                            }
+                            return v
+                        }()
+                        output = try await model.generate(
+                            text: chunk.text,
+                            voice: voiceArg,
+                            refAudio: refAudio,
+                            refText: refAudio != nil ? cachedRefText : nil,
+                            language: langArg
+                        )
                     }
 
-                    let voiceArg: String? = {
-                        if refAudio != nil { return nil }
-                        guard let v = voiceArgument?.trimmingCharacters(in: .whitespacesAndNewlines), !v.isEmpty else {
-                            return nil
-                        }
-                        return v
-                    }()
-                    let refTextArg: String? = (refAudio != nil && cloneRefText?.isEmpty == false) ? cloneRefText : nil
-                    let langArg: String? = (option.supportsMultilingual || self.useCustomRepo) ? language : nil
-
-                    let output = try await model.generate(
-                        text: chunk.text,
-                        voice: voiceArg,
-                        refAudio: refAudio,
-                        refText: refTextArg,
-                        language: langArg
-                    )
                     var samples = output.asArray(Float.self)
                     Memory.clearCache()
 
                     guard !samples.isEmpty else { continue }
+
+                    // When narrating without a saved voice profile on a cloning-capable model,
+                    // lock & cache Chunk 1's voice as the job's single speaker embedding for Chunks 2..N.
+                    if shouldLockNarrator && idx == 0 && cachedRefSamples == nil && option.supportsVoiceCloning {
+                        let minLockSamples = sampleRate * 2
+                        if samples.count >= minLockSamples {
+                            let maxLockSamples = sampleRate * 10
+                            let lockedSlice = samples.count > maxLockSamples
+                                ? Array(samples.prefix(maxLockSamples))
+                                : samples
+                            cachedRefSamples = lockedSlice
+                            cachedRefText = chunk.text
+                            if let qwenModel = model as? Qwen3TTSModel,
+                               let cond = try? qwenModel.prepareReferenceConditioning(
+                                   refAudio: MLXArray(lockedSlice),
+                                   refText: chunk.text,
+                                   language: langArg
+                               ) {
+                                eval([cond.speakerEmbedding, cond.referenceSpeechCodes, cond.referenceTextTokenIDs].compactMap { $0 })
+                                cachedQwenConditioning = cond
+                                speakerCachedLabel = " · voice locked (emb)"
+                            } else {
+                                speakerCachedLabel = " · voice locked"
+                            }
+                        }
+                    }
+
                     Self.applyEdgeFade(&samples, sampleRate: sampleRate, fadeMs: 5.0)
                     try writer.append(samples: samples)
                     totalSamplesWritten += samples.count
@@ -430,6 +547,13 @@ final class AudioStudioEngine: NSObject, ObservableObject, AVAudioPlayerDelegate
                     self.isGenerating = false
                     self.lastError = Task.isCancelled ? nil : "Model produced no audio samples."
                     self.statusMessage = Task.isCancelled ? "Cancelled." : ""
+                    PocketLiveActivityManager.shared.endModelRun(
+                        status: "failed",
+                        modelName: modelDisplayName,
+                        metricPrimary: "Empty",
+                        metricSecondary: "\(PocketLiveActivityManager.freeMemoryMB()) MB free",
+                        detail: self.lastError ?? "Cancelled"
+                    )
                     return
                 }
 
@@ -437,10 +561,18 @@ final class AudioStudioEngine: NSObject, ObservableObject, AVAudioPlayerDelegate
                 self.refreshSavedRecordings()
                 let cancelSuffix = Task.isCancelled ? " (partial — cancelled)" : ""
                 self.statusMessage = String(
-                    format: "Saved %@ · %.1fs (%d/%d chunks · %.1fx RT)%@",
-                    outFilename, finalDuration, writtenChunks, chunks.count, rtf, cancelSuffix
+                    format: "Saved %@ · %.1fs (%d/%d chunks · %.1fx RT · seed %llu%@)%@",
+                    outFilename, finalDuration, writtenChunks, chunks.count, rtf, jobSeed, speakerCachedLabel, cancelSuffix
                 )
                 appLog("audio-studio: \(self.statusMessage)", source: "tts")
+                PocketLiveActivityManager.shared.endModelRun(
+                    status: "completed",
+                    modelName: modelDisplayName,
+                    metricPrimary: String(format: "%.1fs WAV", finalDuration),
+                    metricSecondary: String(format: "%.1fx RT · seed %llu", rtf, jobSeed),
+                    progress: 1.0,
+                    detail: outFilename
+                )
                 try? self.play(url: outURL)
             } catch is CancellationError {
                 try? writer.finalize()
@@ -453,6 +585,14 @@ final class AudioStudioEngine: NSObject, ObservableObject, AVAudioPlayerDelegate
                 self.statusMessage = writtenChunks > 0
                     ? "Cancelled — saved partial audio (\(String(format: "%.1fs", self.generatedSeconds)))."
                     : "Cancelled."
+                PocketLiveActivityManager.shared.endModelRun(
+                    status: "completed",
+                    modelName: modelDisplayName,
+                    metricPrimary: String(format: "%.1fs partial", self.generatedSeconds),
+                    metricSecondary: "\(writtenChunks)/\(chunks.count) chunks",
+                    progress: Double(writtenChunks) / Double(max(1, chunks.count)),
+                    detail: "Cancelled"
+                )
             } catch {
                 try? writer.finalize()
                 if writtenChunks == 0 {
@@ -463,6 +603,13 @@ final class AudioStudioEngine: NSObject, ObservableObject, AVAudioPlayerDelegate
                 self.isGenerating = false
                 self.lastError = error.localizedDescription
                 appLog("audio-studio: generation failed at chunk \(self.currentChunkIndex) — \(error.localizedDescription)", source: "tts")
+                PocketLiveActivityManager.shared.endModelRun(
+                    status: "failed",
+                    modelName: modelDisplayName,
+                    metricPrimary: "Chunk \(self.currentChunkIndex) err",
+                    metricSecondary: "\(PocketLiveActivityManager.freeMemoryMB()) MB free",
+                    detail: error.localizedDescription
+                )
             }
         }
     }

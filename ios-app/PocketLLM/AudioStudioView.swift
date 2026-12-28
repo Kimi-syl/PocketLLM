@@ -241,7 +241,24 @@ struct AudioStudioView: View {
                 .disabled(scriptText.isEmpty)
             }
 
-            DisclosureGroup("Chunking & Pacing") {
+            DisclosureGroup("Consistency, Chunking & Pacing") {
+                Toggle("Cache Speaker Embedding Across Chunks", isOn: $studio.lockNarratorVoice)
+                Toggle("Fixed Seed for Whole Job", isOn: $studio.useFixedSeed)
+                if studio.useFixedSeed {
+                    HStack {
+                        Text("Seed")
+                            .font(.caption)
+                        TextField("42", text: $studio.seedText)
+                            .keyboardType(.numberPad)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.caption.monospacedDigit())
+                        Button("Random") {
+                            studio.randomizeSeed()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.mini)
+                    }
+                }
                 VStack(alignment: .leading) {
                     Text("Max chunk size: \(Int(maxChunkChars)) chars")
                         .font(.caption)
