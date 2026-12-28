@@ -131,10 +131,14 @@ fn schemas_metadata_and_argument_errors() {
     let mut reg = fx.registry();
 
     let expected = vec![
+        "delete_file",
         "edit_file",
+        "glob_files",
         "history_read",
         "history_search",
         "list_dir",
+        "make_dir",
+        "move_file",
         "read_file",
         "run_shell",
         "search_files",
@@ -1933,4 +1937,61 @@ fn history_search_and_read_use_the_store_with_bounds() {
     let content = is_ok(&out);
     assert_eq!(content.matches('é').count(), 200, "low clamp to 200 failed");
     assert!(content.contains("100 chars remaining"), "{}", content);
+}
+
+#[test]
+fn filesystem_extended_and_host_tools() {
+    let fx = Fixture::new();
+    let mut reg = fx.registry();
+
+    // make_dir + write_file + glob_files + move_file + delete_file
+    let mk = fx.call(&mut reg, "make_dir", json!({"path": "nested/sub"}));
+    assert!(is_ok(&mk).contains("created directory nested/sub"));
+
+    fx.write("nested/sub/alpha.rs", "fn main() {}");
+    fx.write("nested/beta.txt", "hello");
+
+    let gl = fx.call(&mut reg, "glob_files", json!({"pattern": "**/*.rs"}));
+    assert_eq!(is_ok(&gl).trim(), "nested/sub/alpha.rs");
+
+    let mv = fx.call(
+        &mut reg,
+        "move_file",
+        json!({"source": "nested/sub/alpha.rs", "destination": "moved/alpha.rs"}),
+    );
+    assert!(is_ok(&mv).contains("moved nested/sub/alpha.rs -> moved/alpha.rs"));
+    assert_eq!(fx.read("moved/alpha.rs"), "fn main() {}");
+
+    // Refuses deleting workspace root or non-empty dir without recursive=true
+    let bad_root = fx.call(&mut reg, "delete_file", json!({"path": "."}));
+    is_error(&bad_root, "workspace root");
+
+    let bad_dir = fx.call(&mut reg, "delete_file", json!({"path": "moved"}));
+    is_error(&bad_dir, "recursive=true");
+
+    let ok_dir = fx.call(
+        &mut reg,
+        "delete_file",
+        json!({"path": "moved", "recursive": true}),
+    );
+    assert!(is_ok(&ok_dir).contains("deleted directory moved"));
+
+    // Dynamic host tool registration + override
+    reg.register_host_tool(
+        kimi_core::ToolSchema::new(
+            "calculate",
+            "Evaluate math",
+            json!({"type": "object", "properties": {"expression": {"type": "string"}}, "required": ["expression"], "additionalProperties": false}),
+        ),
+        false,
+    );
+    reg.set_host_tool_executor(Some(Box::new(|name, args| {
+        ToolOutcome::success(format!("host:{name}:{args}"))
+    })));
+    let out = fx.call(&mut reg, "calculate", json!({"expression": "2+2"}));
+    assert_eq!(is_ok(&out), "host:calculate:{\"expression\":\"2+2\"}");
+
+    reg.clear_host_tools();
+    assert!(!reg.is_known("calculate"));
+    assert!(reg.is_known("run_shell"));
 }

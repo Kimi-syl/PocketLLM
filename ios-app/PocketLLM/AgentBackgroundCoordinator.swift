@@ -372,6 +372,10 @@ final class AgentBackgroundCoordinator: ObservableObject {
 
     private func startLiveActivity(sessionId: String, taskTitle: String, modelName: String) {
         #if canImport(ActivityKit)
+        guard Bundle.main.object(forInfoDictionaryKey: "NSSupportsLiveActivities") as? Bool == true else {
+            liveActivityActive = false
+            return
+        }
         guard ActivityAuthorizationInfo().areActivitiesEnabled else {
             liveActivityActive = false
             return

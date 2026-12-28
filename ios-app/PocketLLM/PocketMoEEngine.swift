@@ -1,5 +1,6 @@
 #if POCKETMOE_STANDALONE
 import Foundation
+import os
 
 /// Owns one synchronous Rust session. The queue serializes all access except
 /// cancellation, which sets an atomic flag in the C interface.
@@ -58,7 +59,12 @@ final class PocketMoEEngine {
         var directory = state
         try directory.setResourceValues(excluded)
         self.capacity = min(max(context, 1024), 98304)
-        self.cacheMiB = cacheMiB > 0 ? cacheMiB : 512
+        if cacheMiB > 0 {
+            self.cacheMiB = cacheMiB
+        } else {
+            let freeMB = Int(os_proc_available_memory() / (1024 * 1024))
+            self.cacheMiB = min(2560, max(512, freeMB - 2000))
+        }
         self.draftName = draft?.lastPathComponent
         let firstPath = strdup(file.path)
         let secondPath = strdup(second.path)

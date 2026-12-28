@@ -129,6 +129,7 @@ final class KimiAgentEngine: ObservableObject {
             ) {
                 kimi_agent_free_string(raw)
             }
+            registerHostTools(on: handle)
             return handle
         }
 
@@ -157,7 +158,38 @@ final class KimiAgentEngine: ObservableObject {
             }
         }
         handle = created
+        if let created {
+            registerHostTools(on: created)
+        } else {
+            let detail = kimi_agent_last_error().map { String(cString: $0) } ?? "unknown error"
+            appLog("kimi_agent_create failed: \(detail)", source: "agent")
+            DispatchQueue.main.async {
+                self.lastError = "Failed to initialize Kimi Harness: \(detail)"
+            }
+        }
         return created
+    }
+
+    private func registerHostTools(on handle: OpaquePointer) {
+        let disabled = AppSettings.shared.disabledAgentTools
+        let toolsJSON = AgentToolExecutor.shared.hostToolSpecsJSON(disabledTools: disabled)
+        let disabledBuiltinsJSON = AgentToolExecutor.shared.disabledBuiltinsJSON(disabledTools: disabled)
+        let raw = toolsJSON.withCString { tPtr in
+            disabledBuiltinsJSON.withCString { dPtr in
+                kimi_agent_register_host_tools(handle, tPtr, dPtr, kimiToolTrampoline)
+            }
+        }
+        if let raw {
+            kimi_agent_free_string(raw)
+        }
+    }
+
+    func syncToolRegistry() {
+        queue.async {
+            if let h = self.handle {
+                self.registerHostTools(on: h)
+            }
+        }
     }
 
     // MARK: - Actions
@@ -360,6 +392,7 @@ final class KimiAgentEngine: ObservableObject {
 
     private func handleMemoryWarning() {
         refreshMemoryReading()
+        KernariumLinuxEngine.shared.quiesceForBackground()
         appendEvent("iOS memory warning — auto-compacting & clearing KV cache")
         compactNow(reason: "ios_memory_warning")
     }
@@ -605,26 +638,35 @@ final class KimiAgentEngine: ObservableObject {
     }
 
     private static func extractToolCalls(from text: String) -> (String, [[String: Any]]) {
-        let pattern = "<tool_call>\\s*(\\{[\\s\\S]*?\\})\\s*</tool_call>"
-        guard let regex = try? NSRegularExpression(pattern: pattern) else {
+        let blockPattern = "<tool_call>([\\s\\S]*?)</tool_call>"
+        guard let blockRegex = try? NSRegularExpression(pattern: blockPattern, options: [.caseInsensitive]) else {
             return (text, [])
         }
         let ns = text as NSString
-        let matches = regex.matches(in: text, range: NSRange(location: 0, length: ns.length))
+        let matches = blockRegex.matches(in: text, range: NSRange(location: 0, length: ns.length))
         guard !matches.isEmpty else {
             return (text, [])
         }
+
         var calls: [[String: Any]] = []
-        for (idx, match) in matches.enumerated() {
-            let body = ns.substring(with: match.range(at: 1))
-            guard let data = body.data(using: .utf8),
-                  let parsed = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let name = parsed["name"] as? String else { continue }
-            let argsObj = parsed["arguments"] ?? [:]
-            let argsData = (try? JSONSerialization.data(withJSONObject: argsObj, options: [.sortedKeys])) ?? Data("{}".utf8)
-            let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
+        func appendCall(name: String, arguments: Any) {
+            let argsStr: String
+            if let alreadyStr = arguments as? String {
+                // Validate or normalize JSON string arguments.
+                if let d = alreadyStr.data(using: .utf8),
+                   let obj = try? JSONSerialization.jsonObject(with: d),
+                   let norm = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]),
+                   let s = String(data: norm, encoding: .utf8) {
+                    argsStr = s
+                } else {
+                    argsStr = alreadyStr
+                }
+            } else {
+                let d = (try? JSONSerialization.data(withJSONObject: arguments, options: [.sortedKeys])) ?? Data("{}".utf8)
+                argsStr = String(data: d, encoding: .utf8) ?? "{}"
+            }
             calls.append([
-                "id": "call_\(idx + 1)",
+                "id": "call_\(calls.count + 1)",
                 "type": "function",
                 "function": [
                     "name": name,
@@ -632,7 +674,64 @@ final class KimiAgentEngine: ObservableObject {
                 ],
             ])
         }
-        let stripped = regex.stringByReplacingMatches(
+
+        for match in matches {
+            var body = ns.substring(with: match.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+            // Strip optional markdown code fences inside <tool_call>...</tool_call>.
+            if body.hasPrefix("```") {
+                if let nl = body.firstIndex(of: "\n") {
+                    body = String(body[body.index(after: nl)...])
+                }
+                if body.hasSuffix("```") {
+                    body = String(body.dropLast(3))
+                }
+                body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+
+            // Format 1: JSON object or array {"name": "...", "arguments": {...}}
+            if let data = body.data(using: .utf8),
+               let parsed = try? JSONSerialization.jsonObject(with: data) {
+                if let obj = parsed as? [String: Any], let name = obj["name"] as? String {
+                    appendCall(name: name, arguments: obj["arguments"] ?? [:])
+                    continue
+                }
+                if let arr = parsed as? [[String: Any]] {
+                    for obj in arr {
+                        if let name = obj["name"] as? String {
+                            appendCall(name: name, arguments: obj["arguments"] ?? [:])
+                        }
+                    }
+                    continue
+                }
+            }
+
+            // Format 2: Qwen3/Qwen4 XML <function=tool_name><parameter=k>v</parameter></function>
+            if let fnRx = try? NSRegularExpression(pattern: "<function=([^>\\s]+)>([\\s\\S]*?)</function>", options: [.caseInsensitive]),
+               let paramRx = try? NSRegularExpression(pattern: "<parameter=([^>\\s]+)>([\\s\\S]*?)</parameter>", options: [.caseInsensitive]) {
+                let bns = body as NSString
+                for fm in fnRx.matches(in: body, range: NSRange(location: 0, length: bns.length)) {
+                    let fnName = bns.substring(with: fm.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                    let inner = bns.substring(with: fm.range(at: 2))
+                    let ins = inner as NSString
+                    var argMap: [String: Any] = [:]
+                    for pm in paramRx.matches(in: inner, range: NSRange(location: 0, length: ins.length)) {
+                        let key = ins.substring(with: pm.range(at: 1)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        let rawVal = ins.substring(with: pm.range(at: 2)).trimmingCharacters(in: .whitespacesAndNewlines)
+                        if let vd = rawVal.data(using: .utf8),
+                           let jsonVal = try? JSONSerialization.jsonObject(with: vd, options: [.fragmentsAllowed]) {
+                            argMap[key] = jsonVal
+                        } else {
+                            argMap[key] = rawVal
+                        }
+                    }
+                    if !fnName.isEmpty {
+                        appendCall(name: fnName, arguments: argMap)
+                    }
+                }
+            }
+        }
+
+        let stripped = blockRegex.stringByReplacingMatches(
             in: text,
             range: NSRange(location: 0, length: ns.length),
             withTemplate: ""
@@ -652,7 +751,28 @@ final class KimiAgentEngine: ObservableObject {
         guard let data = json.data(using: .utf8),
               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let kind = obj["kind"] as? String else { return }
+        if let payload = obj["data"] as? [String: Any],
+           let name = (payload["name"] as? String) ?? (payload["tool"] as? String) {
+            if let preview = payload["args_preview"] as? String, !preview.isEmpty {
+                appendEvent("\(kind): \(name) \(String(preview.prefix(80)))")
+                return
+            }
+            if let status = payload["status"] as? String {
+                appendEvent("\(kind): \(name) [\(status)]")
+                return
+            }
+            appendEvent("\(kind): \(name)")
+            return
+        }
         appendEvent(kind)
+    }
+
+    fileprivate func handleHostTool(name: String, argsJSON: String) -> String {
+        let outcome = AgentToolExecutor.shared.execute(name: name, argsJSON: argsJSON)
+        return encodeJSON([
+            "content": outcome.content,
+            "is_error": outcome.isError,
+        ])
     }
 
     private struct Envelope<T: Decodable>: Decodable {
@@ -684,4 +804,17 @@ private func kimiEventTrampoline(
     guard let userCtx, let eventJSON else { return }
     let engine = Unmanaged<KimiAgentEngine>.fromOpaque(userCtx).takeUnretainedValue()
     engine.handleEvent(json: String(cString: eventJSON))
+}
+
+private func kimiToolTrampoline(
+    userCtx: UnsafeMutableRawPointer?,
+    toolName: UnsafePointer<CChar>?,
+    argsJSON: UnsafePointer<CChar>?
+) -> UnsafeMutablePointer<CChar>? {
+    guard let userCtx, let toolName, let argsJSON else { return nil }
+    let engine = Unmanaged<KimiAgentEngine>.fromOpaque(userCtx).takeUnretainedValue()
+    let name = String(cString: toolName)
+    let args = String(cString: argsJSON)
+    let resp = engine.handleHostTool(name: name, argsJSON: args)
+    return strdup(resp)
 }

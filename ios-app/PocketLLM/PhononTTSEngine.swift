@@ -357,7 +357,7 @@ final class PhononTTSEngine: ObservableObject {
 
     @available(iOS 18.0, *)
     private static func phononLanguage(for code: String) -> Language {
-        Language(rawValue: code) ?? .english
+        Language(rawValue: code) ?? .none
     }
 
     @available(iOS 18.0, *)
@@ -371,6 +371,9 @@ final class PhononTTSEngine: ObservableObject {
                 appLog("tts: compiling Core ML models for \(modelId) (first run only)", source: "tts")
             }
             let engine = try await Phonon.load(models: directory, language: lang, computeUnit: unit)
+            if let initialVoice = engine.voices.first {
+                try? await engine.setVoice(initialVoice)
+            }
             let audioPlayer = try PhononPlayer()
             backend = Backend(modelId: modelId, phonon: engine, player: audioPlayer)
             voices = engine.voices
@@ -408,34 +411,54 @@ final class PhononTTSEngine: ObservableObject {
         if !selectedOption.isSystem, #available(iOS 18.0, *), let backend = backend as? Backend {
             let engine = backend.phonon
             let player = backend.player
+            player.ensureRunning()
             playback = Task { [weak self] in
                 do {
                     let stats = try await engine.speak(trimmed) { chunk in
                         player.enqueue(chunk)
                     }
+                    guard !Task.isCancelled else { return }
                     let first = stats.timeToFirstAudio
                     let firstMs = Double(first.components.seconds) * 1000
                         + Double(first.components.attoseconds) / 1e15
                     await MainActor.run {
+                        guard !Task.isCancelled else { return }
                         self?.lastFirstChunkMilliseconds = firstMs
                         self?.lastRealtimeFactor = stats.realtimeFactor
-                        appLog(String(format: "tts: first audio %.0f ms · %.1fx realtime · %.1fs audio",
-                                      firstMs, stats.realtimeFactor, stats.audioSeconds), source: "tts")
+                        appLog(String(format: "tts: first audio %.0f ms · %.1fx realtime · %.1fs audio (%d frames)",
+                                      firstMs, stats.realtimeFactor, stats.audioSeconds, stats.frames), source: "tts")
+                        // Guard against degenerate single-frame EOS on Core ML: fall back so speech is audible.
+                        if stats.audioSeconds < 0.2 && trimmed.count >= 16 {
+                            appLog("tts: Phonon produced degenerate short audio (\(String(format: "%.2fs", stats.audioSeconds))); falling back to Apple System Voice", source: "tts")
+                            self?.speakWithSystemVoice(trimmed)
+                        }
                     }
                 } catch is CancellationError {
                     // User stopped playback.
                 } catch {
+                    guard !Task.isCancelled else { return }
                     await MainActor.run {
-                        appLog("tts: speak failed — \(error.localizedDescription)", source: "tts")
+                        guard !Task.isCancelled else { return }
+                        appLog("tts: speak failed — \(error.localizedDescription); falling back to Apple System Voice", source: "tts")
+                        self?.speakWithSystemVoice(trimmed)
                     }
                 }
             }
             return
         }
 
+        speakWithSystemVoice(trimmed)
+    }
+
+    private func speakWithSystemVoice(_ text: String) {
+        #if os(iOS)
+        let session = AVAudioSession.sharedInstance()
+        try? session.setCategory(.playback, mode: .spokenAudio, options: [.mixWithOthers])
+        try? session.setActive(true)
+        #endif
         let synth = synthesizer ?? AVSpeechSynthesizer()
         synthesizer = synth
-        let utterance = AVSpeechUtterance(string: trimmed)
+        let utterance = AVSpeechUtterance(string: text)
         if !selectedSystemVoiceId.isEmpty, let voice = AVSpeechSynthesisVoice(identifier: selectedSystemVoiceId) {
             utterance.voice = voice
         } else {

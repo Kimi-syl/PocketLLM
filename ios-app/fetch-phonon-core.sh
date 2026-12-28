@@ -11,10 +11,10 @@
 # Run from anywhere; writes ios-app/PhononCore/{lib,include}. Safe to re-run.
 set -euo pipefail
 
-VERSION="v0.6.0"
+VERSION="v0.10.2"
 URL="https://github.com/gradium-ai/xn-ptts/releases/download/${VERSION}/PhononCore.xcframework.zip"
-# From Package.swift of the same tag (binaryTarget checksum).
-SHA256="1c7e5a77d4f051f064eebe73b39ff1025ee41e1263503d14cabdd927d90514aa"
+# From SHA256SUMS of gradium-ai/xn-ptts v0.10.2 (iOS 27 Core ML fixes + zero-copy driver).
+SHA256="92a4c1c154f311deed11eb7c4c4d6e58ccb6e72c122da10d1c6e3f8c5a2ac648"
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 DEST="${HERE}/PhononCore"
