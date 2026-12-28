@@ -1,119 +1,191 @@
 import AVFoundation
 import Foundation
 
-/// On-device text-to-speech manager supporting:
-/// - **Prebundled Phonon 31M** (`gradium/phonon-31m-en`, Apache-2.0, Core ML on Apple Neural Engine / CPU FP32)
-/// - **Downloadable Phonon 40M** HuggingFace Core ML packs (Multilingual EN/FR/DE/ES/PT + single-language HQ packs)
-/// - **Apple System Voices** (`AVSpeechSynthesizer` across all installed iOS/iPadOS languages, rates & pitches)
+/// On-device daily text-to-speech manager supporting:
+/// - **Prebundled Phonon 31M** (`gradium/phonon-31m-en`, Apache-2.0, Core ML on ANE / CPU FP32)
+/// - **Lightweight Daily MLX Neural TTS** (`Kokoro 82M` 50+ voices, `Chatterbox Turbo 4-bit`,
+///   `MOSS-TTS-Nano 100M` ZH/EN, `Pocket-TTS`, `Soprano 80M`, `KittenTTS Nano`)
+/// - **Downloadable Phonon 40M** HuggingFace Core ML packs
+/// - **Apple System Voices** (`AVSpeechSynthesizer` across all installed iOS/iPadOS languages)
+///
+/// Larger studio models (Qwen3-TTS 1.7B VoiceDesign / CustomVoice, VoxCPM2, Orpheus 3B,
+/// long-form narration, and Voice Cloning) live in the dedicated **Audio** tab.
 @MainActor
 final class PhononTTSEngine: NSObject, ObservableObject, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate {
 
     static let shared = PhononTTSEngine()
+
+    enum EngineKind: Hashable {
+        case phononCoreML
+        case mlxLightweight
+        case appleSystem
+    }
 
     struct ModelOption: Identifiable, Hashable {
         let id: String
         let title: String
         let subtitle: String
         let defaultLanguage: String
-        let isSystem: Bool
+        let kind: EngineKind
         let isPrebundled: Bool
         let downloadBaseURL: URL?
+        let mlxRepoId: String?
+        let presetVoices: [String]
+        let sizeLabel: String
+
+        var isSystem: Bool { kind == .appleSystem }
+        var isMLX: Bool { kind == .mlxLightweight }
     }
 
     enum TestMode: String, CaseIterable, Identifiable {
         case activeEngine = "Active TTS Engine"
-        case directWAV = "Phonon (Direct WAV)"
+        case directWAV = "Direct WAV Player"
         case systemVoice = "Apple System Voice"
         case toneChime = "Audio Beep Test"
         var id: String { rawValue }
     }
 
-    /// Verified Core ML Phonon bundles + Apple System Voice.
+    /// Curated lightweight daily TTS catalog (Core ML + MLX + Apple System).
     static let catalog: [ModelOption] = [
         ModelOption(
             id: "phonon-31m-en",
             title: "Phonon 31M · English (Prebundled)",
-            subtitle: "Apache-2.0 · 31M Core ML · ANE / CPU FP32",
+            subtitle: "Apache-2.0 · 31M Core ML · ANE / CPU FP32 · zero extra download",
             defaultLanguage: "en",
-            isSystem: false,
+            kind: .phononCoreML,
             isPrebundled: true,
-            downloadBaseURL: URL(string: "https://huggingface.co/mosiah/phonon-31m-en-coreml/resolve/main/")
+            downloadBaseURL: URL(string: "https://huggingface.co/mosiah/phonon-31m-en-coreml/resolve/main/"),
+            mlxRepoId: nil,
+            presetVoices: [],
+            sizeLabel: "Prebundled"
+        ),
+        ModelOption(
+            id: "mlx-kokoro-82m",
+            title: "Kokoro 82M · 50+ Voices (MLX)",
+            subtitle: "371 MB · EN/ZH/JA/FR/ES/IT/PT/HI · natural multi-accent voices",
+            defaultLanguage: "en",
+            kind: .mlxLightweight,
+            isPrebundled: false,
+            downloadBaseURL: nil,
+            mlxRepoId: "mlx-community/Kokoro-82M-bf16",
+            presetVoices: [
+                "af_heart", "af_bella", "af_sarah", "af_nova", "af_sky", "af_alloy",
+                "am_adam", "am_michael", "am_echo", "am_fenrir", "am_liam",
+                "bf_emma", "bf_isabella", "bf_alice", "bm_george", "bm_lewis",
+                "jf_alpha", "jf_gongitsune", "jm_kumo",
+                "zf_xiaobei", "zf_xiaoni", "zm_yunjian",
+                "ff_siwis", "ef_dora", "em_alex", "if_sara", "pf_dora", "hf_alpha",
+            ],
+            sizeLabel: "371 MB"
+        ),
+        ModelOption(
+            id: "mlx-chatterbox-turbo-4bit",
+            title: "Chatterbox Turbo 4-bit · Expressive (MLX)",
+            subtitle: "398 MB · English · supports [laugh], [chuckle], [sigh] tags",
+            defaultLanguage: "en",
+            kind: .mlxLightweight,
+            isPrebundled: false,
+            downloadBaseURL: nil,
+            mlxRepoId: "mlx-community/chatterbox-turbo-4bit",
+            presetVoices: ["default"],
+            sizeLabel: "398 MB"
+        ),
+        ModelOption(
+            id: "mlx-moss-tts-nano",
+            title: "MOSS-TTS-Nano 100M · ZH/EN (MLX)",
+            subtitle: "272 MB · compact bilingual Chinese + English neural TTS",
+            defaultLanguage: "zh",
+            kind: .mlxLightweight,
+            isPrebundled: false,
+            downloadBaseURL: nil,
+            mlxRepoId: "mlx-community/MOSS-TTS-Nano-100M",
+            presetVoices: ["default"],
+            sizeLabel: "272 MB"
+        ),
+        ModelOption(
+            id: "mlx-pocket-tts",
+            title: "Pocket-TTS 100M · 8 Voices (MLX)",
+            subtitle: "229 MB · Kyutai fast English TTS (same family as Phonon)",
+            defaultLanguage: "en",
+            kind: .mlxLightweight,
+            isPrebundled: false,
+            downloadBaseURL: nil,
+            mlxRepoId: "mlx-community/pocket-tts",
+            presetVoices: ["alba", "marius", "javert", "jean", "fantine", "cosette", "eponine", "azelma"],
+            sizeLabel: "229 MB"
+        ),
+        ModelOption(
+            id: "mlx-soprano-80m",
+            title: "Soprano 1.1 80M 8-bit · Fast EN (MLX)",
+            subtitle: "118 MB · crisp, ultra-fast lightweight English TTS",
+            defaultLanguage: "en",
+            kind: .mlxLightweight,
+            isPrebundled: false,
+            downloadBaseURL: nil,
+            mlxRepoId: "mlx-community/Soprano-1.1-80M-8bit",
+            presetVoices: ["default"],
+            sizeLabel: "118 MB"
+        ),
+        ModelOption(
+            id: "mlx-kitten-tts-nano",
+            title: "KittenTTS Nano 15M 8-bit (MLX)",
+            subtitle: "40 MB · ultra-tiny English TTS for minimal storage",
+            defaultLanguage: "en",
+            kind: .mlxLightweight,
+            isPrebundled: false,
+            downloadBaseURL: nil,
+            mlxRepoId: "mlx-community/kitten-tts-nano-0.8-8bit",
+            presetVoices: ["Bella", "Jasper"],
+            sizeLabel: "40 MB"
         ),
         ModelOption(
             id: "phonon-40m-multilingual",
-            title: "Phonon 40M · Multilingual (HF)",
-            subtitle: "EN / FR / DE / ES / PT · 40M Core ML",
+            title: "Phonon 40M · Multilingual (Core ML)",
+            subtitle: "EN / FR / DE / ES / PT · 40M Core ML ANE",
             defaultLanguage: "en",
-            isSystem: false,
+            kind: .phononCoreML,
             isPrebundled: false,
-            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-multilingual-coreml/resolve/main/")
+            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-multilingual-coreml/resolve/main/"),
+            mlxRepoId: nil,
+            presetVoices: [],
+            sizeLabel: "~160 MB"
         ),
         ModelOption(
             id: "phonon-40m-en",
-            title: "Phonon 40M · English HQ (HF)",
+            title: "Phonon 40M · English HQ (Core ML)",
             subtitle: "40M English · Core ML ANE",
             defaultLanguage: "en",
-            isSystem: false,
+            kind: .phononCoreML,
             isPrebundled: false,
-            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-en-coreml/resolve/main/")
-        ),
-        ModelOption(
-            id: "phonon-40m-fr",
-            title: "Phonon 40M · French (HF)",
-            subtitle: "40M Français · Core ML ANE",
-            defaultLanguage: "fr",
-            isSystem: false,
-            isPrebundled: false,
-            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-fr-coreml/resolve/main/")
-        ),
-        ModelOption(
-            id: "phonon-40m-de",
-            title: "Phonon 40M · German (HF)",
-            subtitle: "40M Deutsch · Core ML ANE",
-            defaultLanguage: "de",
-            isSystem: false,
-            isPrebundled: false,
-            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-de-coreml/resolve/main/")
-        ),
-        ModelOption(
-            id: "phonon-40m-es",
-            title: "Phonon 40M · Spanish (HF)",
-            subtitle: "40M Español · Core ML ANE",
-            defaultLanguage: "es",
-            isSystem: false,
-            isPrebundled: false,
-            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-es-coreml/resolve/main/")
-        ),
-        ModelOption(
-            id: "phonon-40m-pt",
-            title: "Phonon 40M · Portuguese (HF)",
-            subtitle: "40M Português · Core ML ANE",
-            defaultLanguage: "pt",
-            isSystem: false,
-            isPrebundled: false,
-            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-pt-coreml/resolve/main/")
+            downloadBaseURL: URL(string: "https://huggingface.co/itsmechico/phonon-40m-en-coreml/resolve/main/"),
+            mlxRepoId: nil,
+            presetVoices: [],
+            sizeLabel: "~160 MB"
         ),
         ModelOption(
             id: "apple-system",
             title: "Apple System Voice (AVSpeech)",
-            subtitle: "All iOS/iPadOS voices (EN/ZH/JA/KO/…)",
+            subtitle: "All iOS/iPadOS voices (EN/ZH/JA/KO/…) · 0 RAM",
             defaultLanguage: "en",
-            isSystem: true,
+            kind: .appleSystem,
             isPrebundled: true,
-            downloadBaseURL: nil
+            downloadBaseURL: nil,
+            mlxRepoId: nil,
+            presetVoices: [],
+            sizeLabel: "Built-in"
         ),
     ]
 
     static let languageChoices: [(code: String, label: String)] = [
         ("en", "English"),
+        ("zh", "Chinese"),
+        ("ja", "Japanese"),
+        ("ko", "Korean"),
         ("fr", "French"),
         ("de", "German"),
         ("es", "Spanish"),
         ("pt", "Portuguese"),
         ("it", "Italian"),
-        ("ja", "Japanese"),
-        ("zh", "Chinese"),
-        ("ko", "Korean"),
         ("nl", "Dutch"),
         ("pl", "Polish"),
         ("sv", "Swedish"),
@@ -192,6 +264,7 @@ final class PhononTTSEngine: NSObject, ObservableObject, AVAudioPlayerDelegate, 
         static let systemVoice = "tts.systemVoiceId"
         static let systemRate = "tts.systemRate"
         static let systemPitch = "tts.systemPitch"
+        static let mlxVoicePrefix = "tts.mlxVoice."
     }
 
     @available(iOS 18.0, *)
@@ -251,11 +324,18 @@ final class PhononTTSEngine: NSObject, ObservableObject, AVAudioPlayerDelegate, 
     }
 
     func isInstalled(_ option: ModelOption) -> Bool {
-        if option.isSystem { return true }
-        guard #available(iOS 18.0, *) else { return false }
-        if PhononModels.isInstalled(at: Self.directory(for: option.id)) { return true }
-        if option.isPrebundled, Self.findBundledModelDirectory() != nil { return true }
-        return false
+        switch option.kind {
+        case .appleSystem:
+            return true
+        case .mlxLightweight:
+            guard let repo = option.mlxRepoId else { return false }
+            return MLXDailyTTSEngine.isCached(repoId: repo)
+        case .phononCoreML:
+            guard #available(iOS 18.0, *) else { return false }
+            if PhononModels.isInstalled(at: Self.directory(for: option.id)) { return true }
+            if option.isPrebundled, Self.findBundledModelDirectory() != nil { return true }
+            return false
+        }
     }
 
     func refreshAudioDiagnostics() {
@@ -291,62 +371,117 @@ final class PhononTTSEngine: NSObject, ObservableObject, AVAudioPlayerDelegate, 
     // MARK: - Lifecycle
 
     func prepare() async {
+        // Avoid auto-downloading an uncached MLX model at cold app launch.
+        if selectedOption.isMLX, !isInstalled(selectedOption) {
+            state = .notInstalled
+            voices = selectedOption.presetVoices
+            selectedVoice = savedMLXVoice(for: selectedOption)
+            return
+        }
         await activate(modelId: selectedModelId)
     }
 
     func activate(modelId: String) async {
         selectedModelId = modelId
         let option = selectedOption
-        if option.isSystem {
-            stop()
+        stop()
+
+        switch option.kind {
+        case .appleSystem:
             backend = nil
+            MLXDailyTTSEngine.shared.unload()
             voices = []
             availableLanguages = []
             state = .systemFallback
             appLog("tts: using Apple System Voice", source: "tts")
             return
-        }
 
-        let os = ProcessInfo.processInfo.operatingSystemVersionString
-        guard #available(iOS 18.0, *) else {
-            state = .systemFallback
-            appLog("tts: Phonon needs iOS 18; device reports \(os) — falling back to system voice", source: "tts")
-            return
-        }
-
-        if selectedLanguageCode.isEmpty {
-            selectedLanguageCode = option.defaultLanguage
-        }
-
-        let dir = Self.directory(for: option.id)
-
-        // IMPORTANT: Check prebundled model BEFORE `isInstalled(at: dir)`.
-        // `PhononModels.install(bundled:to:)` compares `bundle.json`'s `built`
-        // timestamp: it is an instant no-op when already current, and automatically
-        // replaces stale bundles (e.g. v0.6.0 -> v0.10.2) + old `.mlmodelc` caches
-        // whenever the user installs an updated IPA over an existing container.
-        if option.isPrebundled, let found = Self.findBundledModelDirectory() {
-            state = .loading
-            do {
-                let installed = try PhononModels.install(bundled: found, to: dir)
-                appLog("tts: verified prebundled \(option.id) at \(installed.path)", source: "tts")
-                await load(at: installed, modelId: option.id)
-            } catch {
-                state = .failed(error.localizedDescription)
-                appLog("tts: phonon install failed — \(error.localizedDescription)", source: "tts")
+        case .mlxLightweight:
+            backend = nil
+            voices = option.presetVoices
+            selectedVoice = savedMLXVoice(for: option)
+            availableLanguages = []
+            guard let repoId = option.mlxRepoId else {
+                state = .failed("Missing MLX repo ID")
+                return
             }
+            if !MLXDailyTTSEngine.isCached(repoId: repoId) {
+                MLXDailyTTSEngine.shared.unload()
+                state = .notInstalled
+                appLog("tts: \(option.title) not cached yet — tap Download & Load", source: "tts")
+                return
+            }
+            await loadMLXDailyModel(option: option)
             return
-        }
 
-        if PhononModels.isInstalled(at: dir) {
-            await load(at: dir, modelId: option.id)
-            return
-        }
+        case .phononCoreML:
+            MLXDailyTTSEngine.shared.unload()
+            let os = ProcessInfo.processInfo.operatingSystemVersionString
+            guard #available(iOS 18.0, *) else {
+                state = .systemFallback
+                appLog("tts: Phonon needs iOS 18; device reports \(os) — falling back to system voice", source: "tts")
+                return
+            }
 
-        backend = nil
-        voices = []
-        state = .notInstalled
-        appLog("tts: \(option.id) is not installed yet — tap Download to fetch from Hugging Face", source: "tts")
+            if selectedLanguageCode.isEmpty {
+                selectedLanguageCode = option.defaultLanguage
+            }
+
+            let dir = Self.directory(for: option.id)
+
+            // Check prebundled model BEFORE `isInstalled(at: dir)` so updated IPAs
+            // automatically replace stale Core ML bundles (e.g. v0.6.0 -> v0.10.2).
+            if option.isPrebundled, let found = Self.findBundledModelDirectory() {
+                state = .loading
+                do {
+                    let installed = try PhononModels.install(bundled: found, to: dir)
+                    appLog("tts: verified prebundled \(option.id) at \(installed.path)", source: "tts")
+                    await load(at: installed, modelId: option.id)
+                } catch {
+                    state = .failed(error.localizedDescription)
+                    appLog("tts: phonon install failed — \(error.localizedDescription)", source: "tts")
+                }
+                return
+            }
+
+            if PhononModels.isInstalled(at: dir) {
+                await load(at: dir, modelId: option.id)
+                return
+            }
+
+            backend = nil
+            voices = []
+            state = .notInstalled
+            appLog("tts: \(option.id) is not installed yet — tap Download to fetch from Hugging Face", source: "tts")
+        }
+    }
+
+    private func savedMLXVoice(for option: ModelOption) -> String? {
+        let saved = UserDefaults.standard.string(forKey: Key.mlxVoicePrefix + option.id)
+        if let saved, option.presetVoices.contains(saved) { return saved }
+        return option.presetVoices.first
+    }
+
+    private func loadMLXDailyModel(option: ModelOption) async {
+        guard let repoId = option.mlxRepoId else { return }
+        state = .loading
+        let started = CFAbsoluteTimeGetCurrent()
+        let token = AppSettings.shared.hfToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            let sr = try await MLXDailyTTSEngine.shared.load(repoId: repoId, hfToken: token.isEmpty ? nil : token)
+            voices = option.presetVoices
+            selectedVoice = savedMLXVoice(for: option)
+            state = .ready
+            refreshAudioDiagnostics()
+            appLog(String(format: "tts: MLX %@ ready in %.2fs · %d Hz · route=%@",
+                          option.title,
+                          CFAbsoluteTimeGetCurrent() - started,
+                          sr,
+                          lastOutputRoute), source: "tts")
+        } catch {
+            state = .failed(error.localizedDescription)
+            appLog("tts: MLX load failed — \(error.localizedDescription)", source: "tts")
+        }
     }
 
     func reloadCurrentBackend() async {
@@ -365,8 +500,13 @@ final class PhononTTSEngine: NSObject, ObservableObject, AVAudioPlayerDelegate, 
     }
 
     func downloadSelectedModel() async {
-        guard let url = selectedOption.downloadBaseURL else { return }
-        await downloadModels(from: url, modelId: selectedOption.id)
+        let option = selectedOption
+        if option.isMLX {
+            await loadMLXDailyModel(option: option)
+            return
+        }
+        guard let url = option.downloadBaseURL else { return }
+        await downloadModels(from: url, modelId: option.id)
     }
 
     func downloadModels(from base: URL, modelId: String? = nil) async {
@@ -393,7 +533,23 @@ final class PhononTTSEngine: NSObject, ObservableObject, AVAudioPlayerDelegate, 
         }
     }
 
+    func unloadCurrentMLXModel() {
+        stop()
+        MLXDailyTTSEngine.shared.unload()
+        if selectedOption.isMLX {
+            state = .notInstalled
+        }
+    }
+
     func deleteDownloadedModel(_ option: ModelOption) {
+        if option.isMLX, let repoId = option.mlxRepoId {
+            if selectedModelId == option.id {
+                stop()
+                state = .notInstalled
+            }
+            MLXDailyTTSEngine.shared.deleteCachedModel(repoId: repoId)
+            return
+        }
         guard !option.isSystem, #available(iOS 18.0, *) else { return }
         let dir = Self.directory(for: option.id)
         if selectedModelId == option.id {
@@ -482,7 +638,7 @@ final class PhononTTSEngine: NSObject, ObservableObject, AVAudioPlayerDelegate, 
         guard !trimmed.isEmpty else { return }
         if selectedOption.isSystem {
             testSpeech(trimmed, mode: .systemVoice)
-        } else if preferDirectWAVPlayer {
+        } else if selectedOption.isMLX || preferDirectWAVPlayer {
             testSpeech(trimmed, mode: .directWAV)
         } else {
             testSpeech(trimmed, mode: .activeEngine)
@@ -510,6 +666,17 @@ final class PhononTTSEngine: NSObject, ObservableObject, AVAudioPlayerDelegate, 
             return
         }
 
+        if selectedOption.isMLX {
+            let option = selectedOption
+            isSpeaking = true
+            lastTestReport = "Synthesizing with \(option.title)…"
+            playback = Task { [weak self] in
+                guard let self else { return }
+                await self.runMLXSpeak(text: trimmed, option: option)
+            }
+            return
+        }
+
         guard #available(iOS 18.0, *), let currentBackend = backend as? Backend else {
             lastTestReport = "Phonon not loaded (\(stateLabel)); using Apple System Voice."
             speakWithSystemVoice(trimmed)
@@ -531,8 +698,72 @@ final class PhononTTSEngine: NSObject, ObservableObject, AVAudioPlayerDelegate, 
         }
     }
 
+    private func runMLXSpeak(text: String, option: ModelOption) async {
+        guard let repoId = option.mlxRepoId else {
+            speakWithSystemVoice(text)
+            return
+        }
+        if MLXDailyTTSEngine.shared.activeRepoId != repoId {
+            await loadMLXDailyModel(option: option)
+        }
+        guard !Task.isCancelled, MLXDailyTTSEngine.shared.activeRepoId == repoId else {
+            isSpeaking = false
+            return
+        }
+
+        let started = CFAbsoluteTimeGetCurrent()
+        do {
+            let voice = selectedVoice ?? option.presetVoices.first
+            let (samples, sampleRate) = try await MLXDailyTTSEngine.shared.synthesize(
+                text: text,
+                voice: voice,
+                language: nil
+            )
+            guard !Task.isCancelled else {
+                isSpeaking = false
+                return
+            }
+
+            let wallSec = max(0.001, CFAbsoluteTimeGetCurrent() - started)
+            let durationSec = Double(samples.count) / Double(max(1, sampleRate))
+            let rtf = durationSec / wallSec
+            var peak: Float = 0
+            for s in samples where s.isFinite {
+                let a = abs(s)
+                if a > peak { peak = a }
+            }
+
+            lastFirstChunkMilliseconds = wallSec * 1000.0
+            lastRealtimeFactor = rtf
+            refreshAudioDiagnostics()
+
+            guard samples.count > 0, peak >= 1e-4 else {
+                lastTestReport = "MLX TTS returned silent PCM (peak=\(String(format: "%.5f", peak))) — fell back to Apple System Voice"
+                speakWithSystemVoice(text)
+                return
+            }
+
+            let wav = Self.encodePCM16WAV(samples: samples, sampleRate: UInt32(sampleRate))
+            try playWAVData(wav)
+            let volPct = Int((lastOutputVolume * 100).rounded())
+            let muteHint = volPct == 0 ? " (Device volume is 0%!)" : ""
+            lastTestReport = String(
+                format: "OK · %@ (MLX) · %.2fs · %.1fx RT · peak %.2f · %@ %d%%%@",
+                option.id, durationSec, rtf, peak, lastOutputRoute, volPct, muteHint
+            )
+            appLog("tts: \(lastTestReport)", source: "tts")
+        } catch is CancellationError {
+            isSpeaking = false
+        } catch {
+            guard !Task.isCancelled else { return }
+            appLog("tts: MLX speak failed — \(error.localizedDescription); falling back to Apple System Voice", source: "tts")
+            lastTestReport = "MLX error (\(error.localizedDescription)) — fell back to Apple System Voice"
+            speakWithSystemVoice(text)
+        }
+    }
+
     /// Plays a 440 Hz -> 660 Hz chime via `AVAudioPlayer` to verify iPad audio output
-    /// independently of Phonon or AVSpeechSynthesizer.
+    /// independently of Phonon, MLX, or AVSpeechSynthesizer.
     func runAudioToneTest() {
         stop()
         if let err = activatePlaybackSession() {
@@ -657,7 +888,6 @@ final class PhononTTSEngine: NSObject, ObservableObject, AVAudioPlayerDelegate, 
                 let wav = Self.encodePCM16WAV(samples: samples, sampleRate: UInt32(Phonon.sampleRate))
                 try playWAVData(wav)
             } else {
-                // Streaming buffers are already queued in AVAudioPlayerNode.
                 let remaining = max(0.1, durationSec - (CFAbsoluteTimeGetCurrent() - started))
                 Task { @MainActor [weak self] in
                     try? await Task.sleep(for: .seconds(remaining))
@@ -722,12 +952,24 @@ final class PhononTTSEngine: NSObject, ObservableObject, AVAudioPlayerDelegate, 
         appLog("tts: \(lastTestReport)", source: "tts")
     }
 
-    /// Synthesizes `text` into a 24 kHz 16-bit mono PCM WAV for the local OpenAI
-    /// `/v1/audio/speech` endpoint using the active Phonon Core ML backend.
+    /// Synthesizes `text` into a 16-bit mono PCM WAV for the local OpenAI
+    /// `/v1/audio/speech` endpoint using the active Phonon Core ML or MLX TTS backend.
     func synthesizeWAV(_ text: String, voice: String? = nil) async throws -> Data {
+        if selectedOption.isMLX, let repoId = selectedOption.mlxRepoId {
+            if MLXDailyTTSEngine.shared.activeRepoId != repoId {
+                await loadMLXDailyModel(option: selectedOption)
+            }
+            let chosenVoice = (voice?.isEmpty == false ? voice : nil) ?? selectedVoice ?? selectedOption.presetVoices.first
+            let (samples, sr) = try await MLXDailyTTSEngine.shared.synthesize(
+                text: text,
+                voice: chosenVoice,
+                language: nil
+            )
+            return Self.encodePCM16WAV(samples: samples, sampleRate: UInt32(sr))
+        }
         guard #available(iOS 18.0, *), let backend = backend as? Backend else {
             throw NSError(domain: "PhononTTS", code: 1, userInfo: [
-                NSLocalizedDescriptionKey: "Phonon TTS model is not ready. Open Settings → Speech to load or download a Phonon bundle."
+                NSLocalizedDescriptionKey: "TTS model is not ready. Open Settings → Speech to load or download a TTS model."
             ])
         }
         if let voice, !voice.isEmpty, backend.phonon.voices.contains(voice), backend.phonon.voice != voice {
@@ -750,6 +992,11 @@ final class PhononTTSEngine: NSObject, ObservableObject, AVAudioPlayerDelegate, 
     }
 
     func setVoice(_ name: String) {
+        if selectedOption.isMLX {
+            selectedVoice = name
+            UserDefaults.standard.set(name, forKey: Key.mlxVoicePrefix + selectedOption.id)
+            return
+        }
         if #available(iOS 18.0, *), let engine = (backend as? Backend)?.phonon {
             Task {
                 do {

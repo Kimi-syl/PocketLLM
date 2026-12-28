@@ -1,12 +1,18 @@
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// Dedicated on-device Voice Cloning workspace (separate from built-in Phonon TTS).
-///
-/// Supports recording a 5–10 s reference clip via microphone or importing an audio file,
-/// managing saved voice profiles, downloading/loading an on-device MLX voice-cloning model
-/// (`Pocket-TTS 100M` or `Qwen3-TTS 0.6B`), synthesizing cloned speech, and exporting WAV files.
+/// Standalone Navigation wrapper for Voice Cloning (e.g. when opened from Settings).
 struct VoiceCloneView: View {
+    var body: some View {
+        VoiceCloneContentView()
+            .navigationTitle("Voice Cloning")
+            .navigationBarTitleDisplayMode(.inline)
+    }
+}
+
+/// Core Voice Cloning form embedded both inside the dedicated **Audio** tab
+/// (`AudioStudioView`) and in `VoiceCloneView`.
+struct VoiceCloneContentView: View {
     @StateObject private var cloner = VoiceCloneEngine.shared
 
     @State private var newProfileName = ""
@@ -22,8 +28,6 @@ struct VoiceCloneView: View {
             savedProfilesSection
             synthesisSection
         }
-        .navigationTitle("Voice Cloning")
-        .navigationBarTitleDisplayMode(.inline)
         .fileImporter(
             isPresented: $showingImporter,
             allowedContentTypes: [.audio],

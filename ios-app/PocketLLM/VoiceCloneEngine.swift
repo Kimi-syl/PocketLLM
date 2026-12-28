@@ -53,6 +53,15 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
             prefersRefText: false
         ),
         CloneModelOption(
+            id: "chatterbox-turbo-4bit",
+            title: "Chatterbox Turbo 4-bit · Expressive",
+            subtitle: "Compact (~398 MB) · expressive English cloning + [laugh], [chuckle], [sigh]",
+            repoId: "mlx-community/chatterbox-turbo-4bit",
+            approxSizeLabel: "~398 MB",
+            supportsMultilingual: false,
+            prefersRefText: false
+        ),
+        CloneModelOption(
             id: "qwen3-tts-0.6b-4bit",
             title: "Qwen3-TTS 0.6B (4-bit) · Multilingual",
             subtitle: "EN / ZH / JA / KO / FR / DE / ES / PT · zero-shot cloning (~1.63 GB)",
@@ -69,6 +78,15 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
             approxSizeLabel: "~1.90 GB",
             supportsMultilingual: true,
             prefersRefText: true
+        ),
+        CloneModelOption(
+            id: "voxcpm2-4bit",
+            title: "VoxCPM2 2B (4-bit · 48 kHz)",
+            subtitle: "Studio 48 kHz Chinese / English / 30+ languages (~2.20 GB)",
+            repoId: "mlx-community/VoxCPM2-4bit",
+            approxSizeLabel: "~2.20 GB",
+            supportsMultilingual: false,
+            prefersRefText: false
         ),
     ]
 
@@ -163,6 +181,8 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
         }
 
         unloadModel()
+        MLXDailyTTSEngine.shared.unload()
+        AudioStudioEngine.shared.unloadModel()
         ComputeCoordinator.shared.freeImageEngine()
         lastError = nil
         loadState = .loading("Downloading / loading \(option.title)…")
@@ -173,7 +193,7 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
 
         do {
             let model = try await TTS.loadModel(modelRepo: option.repoId, hfToken: hfToken)
-            GPU.set(cacheLimit: 256 * 1024 * 1024)
+            Memory.cacheLimit = 256 * 1024 * 1024
             loadedModel = model
             loadedModelId = option.id
             loadState = .ready(option.title)
@@ -194,7 +214,7 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
         if loadedModel != nil {
             loadedModel = nil
             loadedModelId = nil
-            GPU.clearCache()
+            Memory.clearCache()
             appLog("voice-clone: unloaded model from RAM", source: "tts")
         }
         loadState = .unloaded
