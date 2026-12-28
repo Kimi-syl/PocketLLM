@@ -22,19 +22,62 @@ final class PocketMoEEngine {
         ])
     }
 
-    static func packExperts(_ source: URL) -> String {
+    static func packExperts(_ source: URL, replaceOriginal: Bool = false) -> String {
         let destination = source.deletingPathExtension().appendingPathExtension("pmoe")
         do {
             let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
             let volume = try source.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
-            if let free = volume.volumeAvailableCapacityForImportantUsage, free < Int64(size) + 536870912 {
-                return "Free at least \(ByteCountFormatter.string(fromByteCount: Int64(size) + 536870912, countStyle: .file)) before packing."
+            if let free = volume.volumeAvailableCapacityForImportantUsage, free < Int64(size) + 536_870_912 {
+                return "Free at least \(ByteCountFormatter.string(fromByteCount: Int64(size) + 536_870_912, countStyle: .file)) before packing."
             }
         } catch { return error.localizedDescription }
         guard pmoe_pack(source.path, destination.path) == PMOE_OK else {
             return Self.error().localizedDescription
         }
+        if replaceOriginal {
+            guard pmoe_compare(source.path, destination.path) == PMOE_OK else {
+                return "Packed, but comparison failed; kept original GGUF. \(Self.error().localizedDescription)"
+            }
+            do {
+                try FileManager.default.removeItem(at: source)
+                return "Verified .pmoe and removed duplicate shard 1 GGUF. Reload to use packed experts."
+            } catch {
+                return "Verified .pmoe, but could not remove original GGUF: \(error.localizedDescription)"
+            }
+        }
         return "Verified. Reload shard 1 to use packed experts."
+    }
+
+    static func compactPLE(_ second: URL, bits: UInt32 = 1, removeSource: Bool = true) -> Result<URL, Error> {
+        let ext = bits == 1 ? "ple1" : (bits == 3 ? "ple3" : "ple")
+        let destination = second.deletingPathExtension().appendingPathExtension(ext)
+        let needed: Int64 = bits == 1 ? 3_200_000_000 : (bits == 3 ? 9_400_000_000 : 6_800_000_000)
+        do {
+            let volume = try second.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            if let free = volume.volumeAvailableCapacityForImportantUsage, free < needed {
+                let req = ByteCountFormatter.string(fromByteCount: needed, countStyle: .file)
+                return .failure(NSError(domain: "PocketMoE", code: 4, userInfo: [
+                    NSLocalizedDescriptionKey: "Free at least \(req) of temporary space to compact shard 2 into .\(ext)."
+                ]))
+            }
+        } catch {
+            return .failure(error)
+        }
+        if FileManager.default.fileExists(atPath: destination.path) {
+            try? FileManager.default.removeItem(at: destination)
+        }
+        guard pmoe_compact_ple(second.path, destination.path, bits) == PMOE_OK else {
+            return .failure(Self.error())
+        }
+        guard FileManager.default.fileExists(atPath: destination.path) else {
+            return .failure(NSError(domain: "PocketMoE", code: 5, userInfo: [
+                NSLocalizedDescriptionKey: "Compact .\(ext) file missing after conversion."
+            ]))
+        }
+        if removeSource {
+            try? FileManager.default.removeItem(at: second)
+        }
+        return .success(destination)
     }
 
     init(url: URL, draft: URL?, context: Int, cacheMiB: Int, draftMax: Int) throws {

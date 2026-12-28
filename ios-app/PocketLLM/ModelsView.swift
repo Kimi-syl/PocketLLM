@@ -99,6 +99,8 @@ struct ModelsView: View {
     @State private var kind: ModelStore.Kind = .gguf
     @State private var showImporter = false
     @State private var includeDFlash = true
+    @State private var compactPLE1 = true
+    @State private var selectedQwen4Quant: ModelStore.Qwen4Quant = .iq1M
 
     var body: some View {
         NavigationStack {
@@ -152,16 +154,21 @@ struct ModelsView: View {
             $0.pathExtension.lowercased() == "pmoe"
                 || FileManager.default.fileExists(atPath: $0.deletingPathExtension().appendingPathExtension("pmoe").path)
         } ?? false
+        let installedQuant: ModelStore.Qwen4Quant = installedURL?.lastPathComponent.contains("UD-IQ1_S") == true ? .iq1S : .iq1M
         let compactSizeLabel: String = {
+            let s1 = installedQuant == .iq1S ? 9.75 : 10.83
+            let s2: Double
             switch continuation?.pathExtension {
-            case "ple1": return "13.71"
-            case "ple3": return "19.79"
-            default: return "17.23"
+            case "ple1": s2 = 2.88
+            case "ple3": s2 = 8.96
+            default: s2 = 6.40
             }
+            return String(format: "%.2f", s1 + s2)
         }()
         let hasDFlash = store.isOptimisedQwen4DFlashInstalled
         let active = store.optimisedQwen4Downloads
         let isDownloading = !active.isEmpty
+        let isCompacting = store.compactingQwen4Status != nil
         let avgProgress = active.isEmpty ? 0 : active.map(\.progress).reduce(0, +) / Double(active.count)
 
         return Section {
@@ -170,13 +177,19 @@ struct ModelsView: View {
                     VStack(alignment: .leading, spacing: 3) {
                         Text("Qwen4-35B-A3B · Optimised")
                             .font(.headline)
-                        Text(compact
-                             ? "PocketMoE text only\(packedShard1 ? " · Packed .pmoe" : "") · \(compactSizeLabel) GB · Compact PLE (\(continuation?.pathExtension ?? "ple"))"
-                             : (packedShard1
-                                ? "UD-IQ1_M (Packed .pmoe + shard 2 · 22.35 GB) + optional DFlash2 Q8_0 (431 MB)"
-                                : "UD-IQ1_M (2 shards · 22.35 GB) + optional DFlash2 Q8_0 (431 MB)"))
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                        if installedURL != nil {
+                            Text(compact
+                                 ? "PocketMoE text only\(packedShard1 ? " · Packed .pmoe" : "") · \(compactSizeLabel) GB · Compact PLE (.\(continuation?.pathExtension ?? "ple1"))"
+                                 : "\(installedQuant.rawValue) (\(packedShard1 ? "Packed .pmoe + shard 2" : "2 shards") · \(installedQuant.fullTotalGB) GB) + optional DFlash2 (431 MB)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        } else {
+                            Text(compactPLE1
+                                 ? "Official Unsloth \(selectedQwen4Quant.rawValue) + auto 1-bit .ple1 · \(selectedQwen4Quant.compactPLE1TotalGB) GB final (saves 8.64 GB)"
+                                 : "Official Unsloth \(selectedQwen4Quant.rawValue) (2 shards · \(selectedQwen4Quant.fullTotalGB) GB) + optional DFlash2 (431 MB)")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
                     }
                     Spacer()
                     if installedURL != nil {
@@ -186,10 +199,31 @@ struct ModelsView: View {
                     }
                 }
 
+                if installedURL == nil {
+                    Picker("Quant", selection: $selectedQwen4Quant) {
+                        ForEach(ModelStore.Qwen4Quant.allCases) { q in
+                            Text(compactPLE1 ? q.shortLabel : "\(q.rawValue) (\(q.fullTotalGB) GB)").tag(q)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    #if POCKETMOE_STANDALONE
+                    Toggle("Compact 1-bit PLE (.ple1 · saves 8.64 GB, ~14.4 GB peak)", isOn: $compactPLE1)
+                        .font(.caption)
+                    #endif
+                }
+
                 Toggle("Include DFlash2 speculative drafter (+431 MB)", isOn: $includeDFlash)
                     .font(.caption)
 
-                if isDownloading {
+                if let compactStatus = store.compactingQwen4Status {
+                    HStack(spacing: 8) {
+                        ProgressView()
+                        Text(compactStatus)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                } else if isDownloading {
                     VStack(alignment: .leading, spacing: 4) {
                         ProgressView(value: avgProgress)
                         Text("Downloading \(active.count) file(s) · \(Int(avgProgress * 100))%")
@@ -197,38 +231,65 @@ struct ModelsView: View {
                             .foregroundStyle(.secondary)
                     }
                 } else if let url = installedURL {
-                    HStack(spacing: 10) {
-                        Button {
-                            settings.applyQwen4iPadSafePreset()
-                            local.load(
-                                url: url,
-                                contextSize: Int32(settings.contextSize),
-                                threads: settings.threads,
-                                gpuLayers: settings.gpuOffload ? LocalEngine.allLayers : 0,
-                                kvCacheType: Int32(settings.kvCacheType)
-                            )
-                        } label: {
-                            Label("Load Optimised Qwen4", systemImage: "bolt.fill")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 10) {
+                            Button {
+                                settings.applyQwen4iPadSafePreset()
+                                local.load(
+                                    url: url,
+                                    contextSize: Int32(settings.contextSize),
+                                    threads: settings.threads,
+                                    gpuLayers: settings.gpuOffload ? LocalEngine.allLayers : 0,
+                                    kvCacheType: Int32(settings.kvCacheType)
+                                )
+                            } label: {
+                                Label("Load Optimised Qwen4", systemImage: "bolt.fill")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
 
-                        if includeDFlash && !hasDFlash {
-                            Button("Add DFlash2") {
-                                store.downloadOptimisedQwen4(includeDFlash: true)
+                            if includeDFlash && !hasDFlash {
+                                Button("Add DFlash2") {
+                                    store.downloadOptimisedQwen4(
+                                        quant: installedQuant,
+                                        compactPLE1: compact,
+                                        includeDFlash: true
+                                    )
+                                }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            }
+                        }
+                        #if POCKETMOE_STANDALONE
+                        if !compact {
+                            Button {
+                                store.compactInstalledQwen4PLE(for: url)
+                            } label: {
+                                Label("Compact Shard 2 → 2.88 GB .ple1 (Free 8.64 GB)", systemImage: "arrow.down.right.and.arrow.up.left")
                             }
                             .buttonStyle(.bordered)
                             .controlSize(.small)
                         }
+                        #endif
                     }
                 } else {
                     Button {
-                        store.downloadOptimisedQwen4(includeDFlash: includeDFlash)
+                        store.downloadOptimisedQwen4(
+                            quant: selectedQwen4Quant,
+                            compactPLE1: compactPLE1,
+                            includeDFlash: includeDFlash
+                        )
                     } label: {
-                        Label("1-Click Download Qwen4 + M2 Preset", systemImage: "arrow.down.circle.fill")
-                            .frame(maxWidth: .infinity)
+                        Label(
+                            compactPLE1
+                                ? "1-Click Compact Download (\(selectedQwen4Quant.compactPLE1TotalGB) GB) + M2 Preset"
+                                : "1-Click Download Qwen4 (\(selectedQwen4Quant.fullTotalGB) GB) + M2 Preset",
+                            systemImage: "arrow.down.circle.fill"
+                        )
+                        .frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
+                    .disabled(isCompacting)
                 }
             }
             .padding(.vertical, 4)
@@ -236,8 +297,8 @@ struct ModelsView: View {
             Text("Recommended for iPad Air M2")
         } footer: {
             Text(compact
-                ? "Using the compact embedding file with shard 1. This requires the standalone text engine. Restore the original second GGUF to use the original IQ4_NL embeddings."
-                : "Downloads the two UD-IQ1_M shards and optional DFlash2 drafter from unsloth/Qwen4-35B-A3B-GGUF. The 96k preset sets the context limit.")
+                ? "Using compact .\(continuation?.pathExtension ?? "ple1") embeddings with shard 1\(packedShard1 ? " (.pmoe packed)" : ""). Runs automatically on the standalone PocketMoE Metal engine."
+                : "Compact 1-Click downloads official Unsloth Shard 2 first, converts & verifies it into 2.88 GB .ple1 (removing the 11.52 GB original), then downloads Shard 1 so peak storage stays ~14.4 GB.")
                 .font(.footnote)
         }
     }

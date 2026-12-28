@@ -12,6 +12,7 @@ struct KimiAgentView: View {
     @AppStorage("settings.fixedPocketDraft") private var fixedDraft = false
     @ObservedObject private var packStore = ModelStore.shared
     @State private var packing = false
+    @State private var replaceAfterPack = true
     @State private var packStatus = ""
     #endif
     @ObservedObject private var agent = KimiAgentEngine.shared
@@ -83,19 +84,23 @@ struct KimiAgentView: View {
                                 Text("Packed .pmoe experts active (1 sequential SSD read per miss). Reload shard 1 if you just packed.")
                                     .font(.caption)
                             } else {
-                                Button(packing ? "Packing and verifying…" : "Pack Qwen4 experts for faster reads") {
+                                Toggle("Replace Shard 1 .gguf after verified pack", isOn: $replaceAfterPack)
+                                    .font(.caption)
+                                Button(packing ? "Packing and verifying…" : "Pack Qwen4 experts → .pmoe") {
                                     packing = true
                                     packStatus = "Keep the app open while packing."
+                                    let replace = replaceAfterPack
                                     DispatchQueue.global(qos: .utility).async {
-                                        let result = PocketMoEEngine.packExperts(source)
+                                        let result = PocketMoEEngine.packExperts(source, replaceOriginal: replace)
                                         DispatchQueue.main.async {
                                             packStatus = result
                                             packing = false
+                                            packStore.refresh()
                                         }
                                     }
                                 }
                                 .disabled(packing)
-                                Text("Optional. Uses about 11 GB of extra storage and keeps the source files. Skip packing if storage is low.")
+                                Text("Temporarily needs ~11 GB free during packing. With Replace ON, removes the duplicate .gguf after bit-exact verification.")
                                     .font(.caption2)
                                 if !packStatus.isEmpty { Text(packStatus).font(.caption) }
                             }
