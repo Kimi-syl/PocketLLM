@@ -75,6 +75,8 @@ targets:
         product: MLX
       - package: mlx-swift
         product: MLXNN
+      - package: mlx-swift
+        product: MLXRandom
       - package: mlx-swift-lm
         product: MLXVLM
       - package: mlx-swift-lm

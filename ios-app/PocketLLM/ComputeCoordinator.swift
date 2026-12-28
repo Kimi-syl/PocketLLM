@@ -31,6 +31,8 @@ final class ComputeCoordinator {
         case llama
         case mlx
         case vlm
+        case mlxTTS
+        case audioStudio
         case voiceClone
     }
 

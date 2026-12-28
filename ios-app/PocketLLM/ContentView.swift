@@ -25,6 +25,9 @@ struct ContentView: View {
             ImageGenView()
                 .tag(4)
                 .tabItem { Label("Images", systemImage: "photo") }
+            AudioStudioView()
+                .tag(7)
+                .tabItem { Label("Audio", systemImage: "waveform") }
             GalleryView()
                 .tag(5)
                 .tabItem { Label("Gallery", systemImage: "photo.on.rectangle.angled") }

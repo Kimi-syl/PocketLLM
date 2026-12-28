@@ -109,7 +109,9 @@ final class ModelStore: ObservableObject {
     @Published private(set) var isSearching = false
     @Published var notice: String?
     /// Live status banner while on-device `.ple1` shard-2 compaction runs.
-    @Published var compactingQwen4Status: String?
+    @Published var compactingQwen4Status: String? {
+        didSet { syncDownloadLiveActivity() }
+    }
 
     private struct PendingCompactDownload {
         let quant: Qwen4Quant
@@ -1105,6 +1107,7 @@ final class ModelStore: ObservableObject {
                     case .success:
                         self.downloads.removeAll { $0.id == id }
                         self.notice = "downloaded \(label)"
+                        self.syncDownloadLiveActivity()
                         self.refresh()
                         onFinished?(true)
                     case .failure(let error):
@@ -1133,6 +1136,7 @@ final class ModelStore: ObservableObject {
                     case .success:
                         self.downloads.removeAll { $0.id == id }
                         self.notice = "downloaded \(label)"
+                        self.syncDownloadLiveActivity()
                         if let repoId { self.finishRepo(repoId: repoId) }
                         self.refresh()
                         #if POCKETMOE_STANDALONE
@@ -1227,17 +1231,28 @@ final class ModelStore: ObservableObject {
         } else {
             downloads.append(download)
         }
+        syncDownloadLiveActivity()
     }
 
     private func setProgress(id: String, fraction: Double) {
         guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
         downloads[index].progress = fraction
+        syncDownloadLiveActivity()
     }
 
     private func setFailure(id: String, message: String) {
         guard let index = downloads.firstIndex(where: { $0.id == id }) else { return }
         downloads[index].failure = message
         notice = message
+        syncDownloadLiveActivity()
+    }
+
+    private func syncDownloadLiveActivity() {
+        let items = downloads.map { ($0.label, $0.progress, $0.failure) }
+        PocketLiveActivityManager.shared.updateModelDownloads(
+            activeItems: items,
+            compactingStatus: compactingQwen4Status
+        )
     }
 
     private func hasWeights(in directory: URL) -> Bool {

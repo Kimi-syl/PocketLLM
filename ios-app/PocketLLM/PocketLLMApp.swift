@@ -29,13 +29,28 @@ struct PocketLLMApp: App {
                 .environmentObject(speech)
                 .environmentObject(localServer)
                 .onOpenURL { url in
-                    // Deep link from Live Activity: pocketllm://agent?session=<id>
-                    guard url.scheme == "pocketllm", url.host == "agent" else { return }
-                    selectedTab = 2
-                    if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
-                       let sid = comps.queryItems?.first(where: { $0.name == "session" })?.value,
-                       !sid.isEmpty, sid != "pending" {
-                        KimiAgentEngine.shared.openDeepLink(sessionId: sid)
+                    // Deep links from Live Activities:
+                    //   pocketllm://agent?session=<id>
+                    //   pocketllm://models
+                    //   pocketllm://chat
+                    //   pocketllm://audio
+                    guard url.scheme == "pocketllm", let host = url.host else { return }
+                    switch host {
+                    case "agent":
+                        selectedTab = 2
+                        if let comps = URLComponents(url: url, resolvingAgainstBaseURL: false),
+                           let sid = comps.queryItems?.first(where: { $0.name == "session" })?.value,
+                           !sid.isEmpty, sid != "pending" {
+                            KimiAgentEngine.shared.openDeepLink(sessionId: sid)
+                        }
+                    case "models":
+                        selectedTab = 1
+                    case "chat":
+                        selectedTab = 0
+                    case "audio":
+                        selectedTab = 7
+                    default:
+                        break
                     }
                 }
         }

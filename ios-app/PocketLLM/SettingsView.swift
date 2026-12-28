@@ -210,12 +210,17 @@ struct SettingsView: View {
                 case .systemFallback:
                     LabeledContent("Status", value: "System fallback (needs iOS 18+)")
                 case .notInstalled:
-                    LabeledContent("Status", value: "Not downloaded")
-                    if speech.selectedOption.downloadBaseURL != nil {
+                    LabeledContent("Status", value: speech.selectedOption.isMLX ? "Not loaded (\(speech.selectedOption.sizeLabel))" : "Not downloaded")
+                    if speech.selectedOption.isMLX || speech.selectedOption.downloadBaseURL != nil {
                         Button {
                             Task { await speech.downloadSelectedModel() }
                         } label: {
-                            Label("Download \(speech.selectedOption.title)", systemImage: "arrow.down.circle")
+                            Label(
+                                speech.selectedOption.isMLX
+                                    ? (speech.isInstalled(speech.selectedOption) ? "Load \(speech.selectedOption.title)" : "Download & Load (\(speech.selectedOption.sizeLabel))")
+                                    : "Download \(speech.selectedOption.title)",
+                                systemImage: "arrow.down.circle"
+                            )
                         }
                         .buttonStyle(.borderedProminent)
                     }
@@ -224,12 +229,17 @@ struct SettingsView: View {
                     ProgressView(value: fraction)
                 case .loading:
                     HStack {
-                        Text("Loading / compiling Core ML…")
+                        Text(speech.selectedOption.isMLX ? "Downloading / loading MLX TTS…" : "Loading / compiling Core ML…")
                         Spacer()
                         ProgressView()
                     }
                 case .ready:
-                    LabeledContent("Status", value: speech.useNeuralEngine ? "Ready · Neural Engine" : "Ready · CPU FP32")
+                    LabeledContent(
+                        "Status",
+                        value: speech.selectedOption.isMLX
+                            ? "Ready · MLX GPU (\(speech.selectedOption.sizeLabel))"
+                            : (speech.useNeuralEngine ? "Ready · Neural Engine" : "Ready · CPU FP32")
+                    )
                     if !speech.voices.isEmpty {
                         Picker("Voice", selection: Binding(
                             get: { speech.selectedVoice ?? speech.voices[0] },
@@ -238,26 +248,40 @@ struct SettingsView: View {
                             ForEach(speech.voices, id: \.self) { Text($0).tag($0) }
                         }
                     }
-                    Picker("Normalization", selection: $speech.selectedLanguageCode) {
-                        ForEach(PhononTTSEngine.languageChoices, id: \.code) { item in
-                            Text(item.label).tag(item.code)
+                    if !speech.selectedOption.isMLX {
+                        Picker("Normalization", selection: $speech.selectedLanguageCode) {
+                            ForEach(PhononTTSEngine.languageChoices, id: \.code) { item in
+                                Text(item.label).tag(item.code)
+                            }
                         }
+                        Toggle("Use Apple Neural Engine (ANE)", isOn: Binding(
+                            get: { speech.useNeuralEngine },
+                            set: { val in
+                                speech.useNeuralEngine = val
+                                Task { await speech.reloadCurrentBackend() }
+                            }
+                        ))
+                        Toggle("Direct WAV Playback (Recommended for LiveContainer)", isOn: $speech.preferDirectWAVPlayer)
                     }
-                    Toggle("Use Apple Neural Engine (ANE)", isOn: Binding(
-                        get: { speech.useNeuralEngine },
-                        set: { val in
-                            speech.useNeuralEngine = val
-                            Task { await speech.reloadCurrentBackend() }
-                        }
-                    ))
-                    Toggle("Direct WAV Playback (Recommended for LiveContainer)", isOn: $speech.preferDirectWAVPlayer)
                     if let ms = speech.lastFirstChunkMilliseconds {
                         LabeledContent("First audio", value: String(format: "%.0f ms", ms))
                     }
                     if let realtime = speech.lastRealtimeFactor {
                         LabeledContent("Speed", value: String(format: "%.1f× real time", realtime))
                     }
-                    if speech.selectedOption.isPrebundled {
+                    if speech.selectedOption.isMLX {
+                        HStack {
+                            Button("Unload from RAM") {
+                                speech.unloadCurrentMLXModel()
+                            }
+                            .font(.footnote)
+                            Spacer()
+                            Button("Delete cached model", role: .destructive) {
+                                speech.deleteDownloadedModel(speech.selectedOption)
+                            }
+                            .font(.footnote)
+                        }
+                    } else if speech.selectedOption.isPrebundled {
                         Button("Reinstall & Recompile Prebundled 31M") {
                             Task { await speech.reinstallPrebundledModel() }
                         }
@@ -271,27 +295,29 @@ struct SettingsView: View {
                 case .failed(let message):
                     LabeledContent("Status", value: "Failed")
                     Text(message).font(.caption).foregroundStyle(.red)
-                    if speech.selectedOption.downloadBaseURL != nil {
-                        Button("Retry Download") {
+                    if speech.selectedOption.isMLX || speech.selectedOption.downloadBaseURL != nil {
+                        Button("Retry Download / Load") {
                             Task { await speech.downloadSelectedModel() }
                         }
                     }
                 }
 
-                DisclosureGroup("Download custom Phonon Core ML URL") {
-                    TextField("https://huggingface.co/.../resolve/main/", text: $customTTSURL)
-                        .textInputAutocapitalization(.never)
-                        .autocorrectionDisabled()
-                        .keyboardType(.URL)
-                        .font(.caption)
-                    Button("Fetch bundle.json") {
-                        if let url = URL(string: customTTSURL.trimmingCharacters(in: .whitespacesAndNewlines)) {
-                            Task { await speech.downloadModels(from: url, modelId: "custom-phonon") }
+                if !speech.selectedOption.isMLX {
+                    DisclosureGroup("Download custom Phonon Core ML URL") {
+                        TextField("https://huggingface.co/.../resolve/main/", text: $customTTSURL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                            .keyboardType(.URL)
+                            .font(.caption)
+                        Button("Fetch bundle.json") {
+                            if let url = URL(string: customTTSURL.trimmingCharacters(in: .whitespacesAndNewlines)) {
+                                Task { await speech.downloadModels(from: url, modelId: "custom-phonon") }
+                            }
                         }
+                        .disabled(URL(string: customTTSURL.trimmingCharacters(in: .whitespacesAndNewlines)) == nil)
                     }
-                    .disabled(URL(string: customTTSURL.trimmingCharacters(in: .whitespacesAndNewlines)) == nil)
+                    .font(.footnote)
                 }
-                .font(.footnote)
             }
 
             // Dedicated TTS & Audio Test (replaces the old blind "Speak a sample" button)
@@ -339,9 +365,9 @@ struct SettingsView: View {
             }
             .padding(.vertical, 4)
         } header: {
-            Text("Speech (TTS)")
+            Text("Daily Speech (TTS)")
         } footer: {
-            Text("Phonon 31M (English, Apache-2.0) is prebundled on the Neural Engine with automatic CPU FP32 fallback if ANE produces silence. Direct WAV Playback uses AVAudioPlayer for reliable sound under LiveContainer.")
+            Text("Lightweight daily engines: Prebundled Phonon 31M (Core ML), Kokoro 82M (50+ voices), Chatterbox Turbo 4-bit, MOSS-TTS-Nano (ZH/EN), Pocket-TTS, Soprano 80M, KittenTTS Nano, or Apple System Voice. For long-form audio generation, big studio models, and Voice Cloning, open the Audio tab.")
                 .font(.footnote)
         }
     }
@@ -352,7 +378,7 @@ struct SettingsView: View {
                 VoiceCloneView()
             } label: {
                 HStack {
-                    Label("Open Voice Cloning Studio", systemImage: "waveform.and.mic")
+                    Label("Voice Cloning Studio", systemImage: "waveform.and.mic")
                     Spacer()
                     Text("\(voiceCloner.profiles.count) saved")
                         .font(.caption)
@@ -360,9 +386,9 @@ struct SettingsView: View {
                 }
             }
         } header: {
-            Text("Voice Cloning (Separate)")
+            Text("Audio Studio & Voice Cloning")
         } footer: {
-            Text("Record or import a 5–10 second voice clip and synthesize cloned speech on-device using Pocket-TTS (~229 MB, English) or Qwen3-TTS 0.6B (~1.6 GB, Multilingual) via MLX.")
+            Text("Full long-form narration (Qwen3-TTS 1.7B VoiceDesign / CustomVoice, VoxCPM2 48 kHz, Orpheus 3B, Chatterbox) and Voice Cloning live in the dedicated Audio tab.")
                 .font(.footnote)
         }
     }

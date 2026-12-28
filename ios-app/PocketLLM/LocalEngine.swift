@@ -513,9 +513,59 @@ final class LocalEngine: ObservableObject {
                   onToken: @escaping (String) -> Void,
                   done: @escaping () -> Void) {
         let pairs: [[String]] = messages.map { [$0.role, $0.content] }
+        let modelLabel = loadedModelName.isEmpty ? "Local Model" : loadedModelName
         #if POCKETMOE_STANDALONE
         if let standalone {
-            standalone.chat(PocketMoEEngine.template(pairs), maxTokens: Int(sampling.maxTokens), emit: onToken, done: done)
+            let started = DispatchTime.now()
+            let lock = NSLock()
+            var firstTokenAt: DispatchTime?
+            var pieceCount = 0
+            PocketLiveActivityManager.shared.startModelRun(
+                engineKind: "PocketMoE",
+                targetTab: "chat",
+                modelName: modelLabel,
+                metricPrimary: "Prefill…",
+                detail: "Standalone Metal"
+            )
+            standalone.chat(
+                PocketMoEEngine.template(pairs),
+                maxTokens: Int(sampling.maxTokens),
+                emit: { piece in
+                    lock.lock()
+                    let now = DispatchTime.now()
+                    if firstTokenAt == nil { firstTokenAt = now }
+                    pieceCount += 1
+                    let count = pieceCount
+                    let first = firstTokenAt ?? now
+                    lock.unlock()
+                    let elapsed = Double(now.uptimeNanoseconds - first.uptimeNanoseconds) / 1_000_000_000
+                    let rate = elapsed > 0.05 ? Double(count) / elapsed : 0
+                    PocketLiveActivityManager.shared.updateModelRun(
+                        modelName: modelLabel,
+                        metricPrimary: String(format: "%.1f tok/s", rate),
+                        metricSecondary: "\(count) tok · \(PocketLiveActivityManager.freeMemoryMB()) MB free",
+                        detail: "PocketMoE Metal"
+                    )
+                    onToken(piece)
+                },
+                done: {
+                    let ended = DispatchTime.now()
+                    lock.lock()
+                    let count = pieceCount
+                    let first = firstTokenAt ?? started
+                    lock.unlock()
+                    let window = Double(ended.uptimeNanoseconds - first.uptimeNanoseconds) / 1_000_000_000
+                    let rate = window > 0 ? Double(count) / window : 0
+                    PocketLiveActivityManager.shared.endModelRun(
+                        status: "completed",
+                        modelName: modelLabel,
+                        metricPrimary: String(format: "%.1f tok/s", rate),
+                        metricSecondary: "\(count) tok · \(PocketLiveActivityManager.freeMemoryMB()) MB free",
+                        detail: "Done"
+                    )
+                    done()
+                }
+            )
             return
         }
         #endif
@@ -532,6 +582,15 @@ final class LocalEngine: ObservableObject {
         let started = DispatchTime.now()
         let lock = NSLock()
         var firstTokenAt: DispatchTime?
+        var streamedPieces = 0
+
+        PocketLiveActivityManager.shared.startModelRun(
+            engineKind: "Chat",
+            targetTab: "chat",
+            modelName: modelLabel,
+            metricPrimary: "Prefill…",
+            detail: "llama.cpp Metal"
+        )
 
         ctx.generate(prompt,
                      maxTokens: Int32(sampling.maxTokens),
@@ -542,7 +601,18 @@ final class LocalEngine: ObservableObject {
             lock.lock()
             let now = DispatchTime.now()
             if firstTokenAt == nil { firstTokenAt = now }
+            streamedPieces += 1
+            let count = streamedPieces
+            let first = firstTokenAt ?? now
             lock.unlock()
+            let elapsed = Double(now.uptimeNanoseconds - first.uptimeNanoseconds) / 1_000_000_000
+            let rate = elapsed > 0.05 ? Double(count) / elapsed : 0
+            PocketLiveActivityManager.shared.updateModelRun(
+                modelName: modelLabel,
+                metricPrimary: String(format: "%.1f tok/s", rate),
+                metricSecondary: "\(count) tok · \(PocketLiveActivityManager.freeMemoryMB()) MB free",
+                detail: "Generating…"
+            )
             onToken(piece)
         } completion: { _, cachedTokens, generatedTokens, _, _ in
             lock.lock()
@@ -560,6 +630,14 @@ final class LocalEngine: ObservableObject {
             let exactTokens = Int(generatedTokens)
             let rate = window > 0 ? Double(exactTokens) / window : 0
             let acceptLen = Double(ctx.lastAcceptLength)
+
+            PocketLiveActivityManager.shared.endModelRun(
+                status: "completed",
+                modelName: modelLabel,
+                metricPrimary: String(format: "%.1f tok/s", rate),
+                metricSecondary: "\(exactTokens) tok · \(PocketLiveActivityManager.freeMemoryMB()) MB free",
+                detail: String(format: "TTFT %.2fs", ttft)
+            )
 
             DispatchQueue.main.async {
                 self.lastTTFT = ttft
