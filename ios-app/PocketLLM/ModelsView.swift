@@ -185,7 +185,9 @@ struct ModelsView: View {
                                 .foregroundStyle(.secondary)
                         } else {
                             Text(compactPLE1
-                                 ? "Official Unsloth \(selectedQwen4Quant.rawValue) + auto 1-bit .ple1 · \(selectedQwen4Quant.compactPLE1TotalGB) GB final (saves 8.64 GB)"
+                                 ? (selectedQwen4Quant == .iq1M
+                                    ? "Direct pre-packed .pmoe (10.83 GB) + 1-bit .ple1 (2.88 GB) · 13.71 GB total (saves 8.64 GB, no on-device conversion)"
+                                    : "Official Unsloth UD-IQ1_S + auto 1-bit .ple1 · 12.63 GB final (saves 8.64 GB)")
                                  : "Official Unsloth \(selectedQwen4Quant.rawValue) (2 shards · \(selectedQwen4Quant.fullTotalGB) GB) + optional DFlash2 (431 MB)")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
@@ -208,8 +210,13 @@ struct ModelsView: View {
                     .pickerStyle(.segmented)
 
                     #if POCKETMOE_STANDALONE
-                    Toggle("Compact 1-bit PLE (.ple1 · saves 8.64 GB, ~14.4 GB peak)", isOn: $compactPLE1)
-                        .font(.caption)
+                    Toggle(
+                        selectedQwen4Quant == .iq1M
+                            ? "Direct pre-packed .pmoe + 1-bit .ple1 (13.71 GB, saves 8.64 GB)"
+                            : "Compact 1-bit PLE (.ple1 · saves 8.64 GB, ~14.4 GB peak)",
+                        isOn: $compactPLE1
+                    )
+                    .font(.caption)
                     #endif
                 }
 
@@ -298,7 +305,7 @@ struct ModelsView: View {
         } footer: {
             Text(compact
                 ? "Using compact .\(continuation?.pathExtension ?? "ple1") embeddings with shard 1\(packedShard1 ? " (.pmoe packed)" : ""). Runs automatically on the standalone PocketMoE Metal engine."
-                : "Compact 1-Click downloads official Unsloth Shard 2 first, converts & verifies it into 2.88 GB .ple1 (removing the 11.52 GB original), then downloads Shard 1 so peak storage stays ~14.4 GB.")
+                : "UD-IQ1_M Compact downloads pre-packed .pmoe (10.83 GB) + 1-bit .ple1 (2.88 GB) directly in parallel from Kimi-syl/PocketMoE Releases — no 11.52 GB shard 2 and no on-device conversion.")
                 .font(.footnote)
         }
     }

@@ -156,8 +156,17 @@ final class ModelStore: ObservableObject {
         static let shard1 = Qwen4Quant.iq1M.shard1
         static let shard1Pmoe = Qwen4Quant.iq1M.shard1Pmoe
         static let shard2 = Qwen4Quant.iq1M.shard2
+        static let shard2Ple1 = "UD-IQ1_M/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.ple1"
         static let dflashQ8 = "MTP/dflash-Qwen4-35B-A3B-Q8_0.gguf"
         static let dflashQ4 = "MTP/dflash-Qwen4-35B-A3B-Q4_K_M.gguf"
+
+        /// Pre-packed `.pmoe` (10.83 GB) + 1-bit `.ple1` (2.88 GB) hosted on the
+        /// public `Kimi-syl/PocketMoE` GitHub Release in <2 GB streamed parts.
+        static let releaseBase = "https://github.com/Kimi-syl/PocketMoE/releases/download/qwen4-ud-iq1m-v1"
+        static let pmoePartCount = 6
+        static let pmoeBytes: Int64 = 10_826_485_760
+        static let ple1PartCount = 2
+        static let ple1Bytes: Int64 = 2_880_064_576
     }
 
     /// Always prefer original weights when both formats are installed.
@@ -237,6 +246,56 @@ final class ModelStore: ObservableObject {
         AppSettings.shared.applyQwen4iPadSafePreset()
 
         #if POCKETMOE_STANDALONE
+        if compactPLE1 && quant == .iq1M {
+            // Fast direct path: download pre-packed `.pmoe` (10.83 GB) and 1-bit `.ple1`
+            // (2.88 GB) in parallel straight from the `Kimi-syl/PocketMoE` GitHub Release —
+            // zero 11.52 GB shard-2 download and zero on-device conversion/packing wait.
+            let ple1Dest = folder.appendingPathComponent(Qwen4Optimised.shard2Ple1)
+            var queued = 0
+            if !hasShard1 {
+                let parts = (1...Qwen4Optimised.pmoePartCount).compactMap { i in
+                    URL(string: "\(Qwen4Optimised.releaseBase)/Qwen4-35B-A3B-UD-IQ1_M-00001-of-00002.pmoe.part\(String(format: "%02d", i))")
+                }.map { URLRequest(url: $0) }
+                beginMultiPart(
+                    id: Self.downloadId(repoId: Qwen4Optimised.repoId, path: Qwen4Optimised.shard1Pmoe),
+                    label: "Qwen4 UD-IQ1_M Shard 1 (.pmoe · 10.83 GB)",
+                    requests: parts,
+                    destination: s1PmoePath,
+                    expectedBytes: Qwen4Optimised.pmoeBytes
+                )
+                queued += 1
+            }
+            if !hasCompactPLE && !fm.fileExists(atPath: s2Path.path) {
+                let parts = (1...Qwen4Optimised.ple1PartCount).compactMap { i in
+                    URL(string: "\(Qwen4Optimised.releaseBase)/Qwen4-35B-A3B-UD-IQ1_M-00002-of-00002.ple1.part\(String(format: "%02d", i))")
+                }.map { URLRequest(url: $0) }
+                beginMultiPart(
+                    id: Self.downloadId(repoId: Qwen4Optimised.repoId, path: Qwen4Optimised.shard2Ple1),
+                    label: "Qwen4 UD-IQ1_M Shard 2 (.ple1 · 2.88 GB)",
+                    requests: parts,
+                    destination: ple1Dest,
+                    expectedBytes: Qwen4Optimised.ple1Bytes
+                )
+                queued += 1
+            } else if !hasCompactPLE && fm.fileExists(atPath: s2Path.path) {
+                compactQwen4Shard2(s2Path, thenDownload: nil)
+            }
+            if includeDFlash {
+                let dflashRel = useLightDraft ? Qwen4Optimised.dflashQ4 : Qwen4Optimised.dflashQ8
+                let dflashPath = folder.appendingPathComponent(dflashRel).path
+                if !fm.fileExists(atPath: dflashPath) {
+                    download(repoId: Qwen4Optimised.repoId, paths: [dflashRel], kind: .gguf)
+                    queued += 1
+                }
+            }
+            if queued == 0 && compactingQwen4Status == nil {
+                notice = "Optimised Qwen4-35B-A3B (.pmoe + .ple1) is already installed."
+                refresh()
+            } else if queued > 0 {
+                notice = "Downloading \(queued) pre-packed file(s) (.pmoe + .ple1 = 13.71 GB) · M2 96k preset applied"
+            }
+            return
+        }
         if compactPLE1 && !hasCompactPLE {
             if fm.fileExists(atPath: s2Path.path) {
                 // Shard 2 is already on disk: compact it first, then download shard 1 / DFlash.
@@ -902,6 +961,31 @@ final class ModelStore: ObservableObject {
     }
 
     // MARK: - Internals
+
+    private func beginMultiPart(
+        id: String, label: String, requests: [URLRequest], destination: URL, expectedBytes: Int64
+    ) {
+        upsert(ActiveDownload(id: id, label: label))
+        FileDownloader.shared.downloadParts(
+            requests,
+            to: destination,
+            expectedBytes: expectedBytes,
+            onProgress: { fraction in
+                DispatchQueue.main.async { self.setProgress(id: id, fraction: fraction) }
+            },
+            onComplete: { result in
+                DispatchQueue.main.async {
+                    switch result {
+                    case .success:
+                        self.downloads.removeAll { $0.id == id }
+                        self.notice = "downloaded \(label)"
+                        self.refresh()
+                    case .failure(let error):
+                        self.setFailure(id: id, message: error.localizedDescription)
+                    }
+                }
+            })
+    }
 
     private func begin(
         id: String, label: String, request: URLRequest, destination: URL,

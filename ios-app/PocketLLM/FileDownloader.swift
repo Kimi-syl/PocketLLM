@@ -77,6 +77,96 @@ final class FileDownloader: NSObject, URLSessionDownloadDelegate {
         task.resume()
     }
 
+    /// Downloads a multi-part split file sequentially, appending each part into
+    /// a staging file and deleting the temporary part immediately so peak extra
+    /// disk space stays bounded to one part (~1.8 GB).
+    func downloadParts(
+        _ requests: [URLRequest],
+        to destination: URL,
+        expectedBytes: Int64,
+        onProgress: @escaping (Double) -> Void,
+        onComplete: @escaping (Result<URL, Error>) -> Void
+    ) {
+        guard !requests.isEmpty else {
+            onComplete(.failure(DownloadError.vanished))
+            return
+        }
+        let fm = FileManager.default
+        let parent = destination.deletingLastPathComponent()
+        try? fm.createDirectory(at: parent, withIntermediateDirectories: true)
+        let staging = destination.appendingPathExtension("joining")
+        try? fm.removeItem(at: staging)
+        guard fm.createFile(atPath: staging.path, contents: nil) else {
+            onComplete(.failure(DownloadError.vanished))
+            return
+        }
+        let totalParts = Double(requests.count)
+
+        func fetchPart(_ index: Int) {
+            let partURL = destination.appendingPathExtension("part\(index)")
+            try? fm.removeItem(at: partURL)
+            self.download(
+                requests[index],
+                to: partURL,
+                onProgress: { frac in
+                    onProgress((Double(index) + frac) / totalParts)
+                },
+                onComplete: { result in
+                    switch result {
+                    case .failure(let err):
+                        try? fm.removeItem(at: partURL)
+                        try? fm.removeItem(at: staging)
+                        onComplete(.failure(err))
+                    case .success(let file):
+                        DispatchQueue.global(qos: .utility).async {
+                            do {
+                                try Self.append(file, to: staging)
+                                try? fm.removeItem(at: file)
+                                if index + 1 < requests.count {
+                                    fetchPart(index + 1)
+                                } else {
+                                    let attrs = try fm.attributesOfItem(atPath: staging.path)
+                                    let finalSize = (attrs[.size] as? Int64) ?? 0
+                                    guard expectedBytes <= 0 || finalSize == expectedBytes else {
+                                        try? fm.removeItem(at: staging)
+                                        throw NSError(domain: "FileDownloader", code: 1, userInfo: [
+                                            NSLocalizedDescriptionKey: "Size mismatch (\(finalSize) vs expected \(expectedBytes) bytes)"
+                                        ])
+                                    }
+                                    if fm.fileExists(atPath: destination.path) {
+                                        try fm.removeItem(at: destination)
+                                    }
+                                    try fm.moveItem(at: staging, to: destination)
+                                    onProgress(1.0)
+                                    onComplete(.success(destination))
+                                }
+                            } catch {
+                                try? fm.removeItem(at: file)
+                                try? fm.removeItem(at: staging)
+                                onComplete(.failure(error))
+                            }
+                        }
+                    }
+                })
+        }
+        fetchPart(0)
+    }
+
+    private static func append(_ source: URL, to destination: URL) throws {
+        let reader = try FileHandle(forReadingFrom: source)
+        defer { try? reader.close() }
+        let writer = try FileHandle(forWritingTo: destination)
+        defer { try? writer.close() }
+        try writer.seekToEnd()
+        while true {
+            let chunk: Data = try autoreleasepool {
+                try reader.read(upToCount: 4 * 1024 * 1024) ?? Data()
+            }
+            if chunk.isEmpty { break }
+            try writer.write(contentsOf: chunk)
+        }
+    }
+
     // MARK: - URLSessionDownloadDelegate
 
     func urlSession(
