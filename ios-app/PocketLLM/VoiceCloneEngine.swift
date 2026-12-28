@@ -228,6 +228,7 @@ final class VoiceCloneEngine: NSObject, ObservableObject, AVAudioPlayerDelegate,
     // MARK: - Model Lifecycle
 
     func loadSelectedModel() async {
+        if case .loading = loadState { return }
         let repo = effectiveRepoId
         guard !repo.isEmpty else {
             lastError = "Enter a valid Hugging Face MLX repository ID."

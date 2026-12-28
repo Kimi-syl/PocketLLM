@@ -148,6 +148,16 @@ final class PocketMoEEngine {
         }
     }
     func drain() { stop(); queue.sync {} }
+    /// Saves state once the current turn finishes (or immediately if idle),
+    /// without aborting an active prompt prefill or generation.
+    func checkpointIfIdle() {
+        queue.async {
+            if pmoe_checkpoint(self.handle) != PMOE_OK {
+                appLog(Self.error().localizedDescription, source: "PocketMoE")
+            }
+        }
+    }
+
     func checkpointOnExpiration() {
         stop()
         queue.async {

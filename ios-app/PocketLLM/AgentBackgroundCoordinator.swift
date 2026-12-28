@@ -37,6 +37,9 @@ final class AgentBackgroundCoordinator: ObservableObject {
 
     #if canImport(ActivityKit)
     private var currentActivity: Activity<AgentActivityAttributes>?
+    /// Latched when running inside a host container (e.g. LiveContainer) whose
+    /// Info.plist omits NSSupportsLiveActivities even though PocketLLM's bundle has it.
+    private var hostMissingLiveActivitiesKey = false
     #endif
 
     private init() {
@@ -88,7 +91,7 @@ final class AgentBackgroundCoordinator: ObservableObject {
             task.setTaskCompleted(success: false)
         }
         #if POCKETMOE_STANDALONE
-        LocalEngine.shared.checkpointPocketMoE()
+        LocalEngine.shared.checkpointPocketMoEIfIdle()
         #endif
         KimiAgentEngine.shared.compactIfNeeded(reason: "bg_maintenance")
         task.setTaskCompleted(success: true)
@@ -106,7 +109,9 @@ final class AgentBackgroundCoordinator: ObservableObject {
         ) { [weak self] _ in
             guard let self else { return }
             #if POCKETMOE_STANDALONE
-            LocalEngine.shared.checkpointPocketMoE()
+            // Queue a non-destructive checkpoint instead of stopping an active turn
+            // so backgrounded runs with keep-alive audio keep generating until real expiration.
+            LocalEngine.shared.checkpointPocketMoEIfIdle()
             #endif
             if self.anyActiveWorkload {
                 self.renewUIKitBackgroundTask()
@@ -154,7 +159,9 @@ final class AgentBackgroundCoordinator: ObservableObject {
             self.startSilentAudioKeepAlive()
         })
 
-        // Kernel-level Jetsam early warning: checkpoint state & trim before kill.
+        // Kernel-level Jetsam early warning: only abort active inference when
+        // free headroom is genuinely critical (< 512 MB). Routine iPadOS memory
+        // pressure warnings at 2-3+ GB free must NOT call stop() on active prefills.
         let source = DispatchSource.makeMemoryPressureSource(
             eventMask: [.warning, .critical],
             queue: .main
@@ -163,16 +170,26 @@ final class AgentBackgroundCoordinator: ObservableObject {
             guard let self else { return }
             let event = source.data
             let freeMB = Int(os_proc_available_memory() / (1024 * 1024))
-            #if POCKETMOE_STANDALONE
-            LocalEngine.shared.checkpointPocketMoE()
-            #endif
-            if event.contains(.critical) {
-                self.lastBackgroundNote = "Critical memory pressure (\(freeMB) MB free) — checkpointed"
-                appLog("memory pressure critical (\(freeMB) MB free) — checkpointed", source: "agent")
+            if event.contains(.critical) && freeMB < 512 {
+                #if POCKETMOE_STANDALONE
+                LocalEngine.shared.checkpointPocketMoE()
+                #endif
+                self.lastBackgroundNote = "Critical low memory (\(freeMB) MB free) — paused & checkpointed"
+                appLog("memory pressure critical (\(freeMB) MB free) — paused & checkpointed", source: "agent")
+                KimiAgentEngine.shared.compactIfNeeded(reason: "memory_critical")
+            } else if event.contains(.critical) {
+                #if POCKETMOE_STANDALONE
+                LocalEngine.shared.checkpointPocketMoEIfIdle()
+                #endif
+                self.lastBackgroundNote = "Memory pressure critical (\(freeMB) MB free) — deferred checkpoint"
+                appLog("memory pressure critical (\(freeMB) MB free) — deferred checkpoint (headroom OK)", source: "agent")
                 KimiAgentEngine.shared.compactIfNeeded(reason: "memory_critical")
             } else if event.contains(.warning) {
-                self.lastBackgroundNote = "Memory pressure warning (\(freeMB) MB free) — checkpointed"
-                appLog("memory pressure warning (\(freeMB) MB free) — checkpointed", source: "agent")
+                #if POCKETMOE_STANDALONE
+                LocalEngine.shared.checkpointPocketMoEIfIdle()
+                #endif
+                self.lastBackgroundNote = "Memory pressure warning (\(freeMB) MB free)"
+                appLog("memory pressure warning (\(freeMB) MB free) — deferred checkpoint", source: "agent")
             }
         }
         source.resume()
@@ -372,6 +389,10 @@ final class AgentBackgroundCoordinator: ObservableObject {
 
     private func startLiveActivity(sessionId: String, taskTitle: String, modelName: String) {
         #if canImport(ActivityKit)
+        guard !hostMissingLiveActivitiesKey else {
+            liveActivityActive = false
+            return
+        }
         guard Bundle.main.object(forInfoDictionaryKey: "NSSupportsLiveActivities") as? Bool == true else {
             liveActivityActive = false
             return
@@ -405,7 +426,13 @@ final class AgentBackgroundCoordinator: ObservableObject {
             liveActivityActive = (currentActivity != nil)
         } catch {
             liveActivityActive = false
-            appLog("live activity start failed: \(error.localizedDescription)", source: "agent")
+            let msg = error.localizedDescription
+            if msg.contains("NSSupportsLiveActivities") {
+                hostMissingLiveActivitiesKey = true
+                appLog("live activities unavailable in host container — disabled for this session", source: "agent")
+            } else {
+                appLog("live activity start failed: \(msg)", source: "agent")
+            }
         }
         #endif
     }

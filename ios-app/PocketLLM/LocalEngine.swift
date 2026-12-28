@@ -56,6 +56,7 @@ final class LocalEngine: ObservableObject {
         lastDraftAcceptLen = stats.rounds == 0 ? 1 : 1 + Double(stats.accepted) / Double(stats.rounds)
     }
     func checkpointPocketMoE() { standalone?.checkpointOnExpiration() }
+    func checkpointPocketMoEIfIdle() { standalone?.checkpointIfIdle() }
     #endif
 
     /// YES when a companion mmproj loaded and reported image support. Gate the

@@ -22,11 +22,18 @@ final class PocketLiveActivityManager {
     private let lock = NSLock()
     private var lastDownloadPush: CFAbsoluteTime = 0
     private var lastRunPush: CFAbsoluteTime = 0
+    /// Latched when running inside a host container (e.g. LiveContainer) whose
+    /// Info.plist omits NSSupportsLiveActivities even though PocketLLM's bundle has it.
+    private var hostMissingLiveActivitiesKey = false
 
     private init() {}
 
     private var canUseLiveActivities: Bool {
         #if canImport(ActivityKit)
+        lock.lock()
+        let unsupported = hostMissingLiveActivitiesKey
+        lock.unlock()
+        guard !unsupported else { return false }
         guard Bundle.main.object(forInfoDictionaryKey: "NSSupportsLiveActivities") as? Bool == true else {
             return false
         }
@@ -34,6 +41,21 @@ final class PocketLiveActivityManager {
         #else
         return false
         #endif
+    }
+
+    private func handleStartError(_ error: Error, kind: String, source: String) {
+        let msg = error.localizedDescription
+        if msg.contains("NSSupportsLiveActivities") {
+            lock.lock()
+            let firstTime = !hostMissingLiveActivitiesKey
+            hostMissingLiveActivitiesKey = true
+            lock.unlock()
+            if firstTime {
+                appLog("live activities unavailable in host container — disabled for this session", source: source)
+            }
+        } else {
+            appLog("\(kind) live activity start failed: \(msg)", source: source)
+        }
     }
 
     static func freeMemoryMB() -> Int {
@@ -131,7 +153,7 @@ final class PocketLiveActivityManager {
                 )
                 setDownloadActivity(created)
             } catch {
-                appLog("download live activity start failed: \(error.localizedDescription)", source: "models")
+                handleStartError(error, kind: "download", source: "models")
             }
         }
         #endif
@@ -175,7 +197,7 @@ final class PocketLiveActivityManager {
             )
             setRunActivity(created)
         } catch {
-            appLog("run live activity start failed: \(error.localizedDescription)", source: "agent")
+            handleStartError(error, kind: "run", source: "agent")
         }
         #endif
     }
