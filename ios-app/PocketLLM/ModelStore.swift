@@ -382,8 +382,27 @@ final class ModelStore: ObservableObject {
                         }
                     )
                 case .singleHF(let relPath):
-                    self.download(repoId: Qwen4Optimised.repoId, paths: [relPath], kind: .gguf)
-                    runStep(idx + 1)
+                    guard let safePath = Self.safeRelativePath(relPath),
+                          let url = HuggingFaceClient.downloadURL(repoId: Qwen4Optimised.repoId, path: safePath)
+                    else {
+                        runStep(idx + 1)
+                        return
+                    }
+                    let folderName = Self.repoFolderName(Qwen4Optimised.repoId)
+                    self.kindByRepo[Qwen4Optimised.repoId] = .gguf
+                    self.pendingByRepo[Qwen4Optimised.repoId, default: 0] += 1
+                    self.begin(
+                        id: Self.downloadId(repoId: Qwen4Optimised.repoId, path: safePath),
+                        label: "\(folderName)/\(safePath)",
+                        request: self.client.request(for: url),
+                        destination: folder.appendingPathComponent(safePath),
+                        repoId: Qwen4Optimised.repoId,
+                        onFinished: { succeeded in
+                            if succeeded {
+                                runStep(idx + 1)
+                            }
+                        }
+                    )
                 }
             }
 
@@ -1098,7 +1117,8 @@ final class ModelStore: ObservableObject {
 
     private func begin(
         id: String, label: String, request: URLRequest, destination: URL,
-        repoId: String? = nil
+        repoId: String? = nil,
+        onFinished: ((Bool) -> Void)? = nil
     ) {
         upsert(ActiveDownload(id: id, label: label))
         FileDownloader.shared.download(
@@ -1121,6 +1141,7 @@ final class ModelStore: ObservableObject {
                             self.compactQwen4Shard2(destination, thenDownload: pending)
                         }
                         #endif
+                        onFinished?(true)
                     case .failure(let error):
                         if self.pendingCompactQwen4?.shard2DownloadId == id {
                             self.pendingCompactQwen4 = nil
@@ -1129,6 +1150,7 @@ final class ModelStore: ObservableObject {
                         // Still dec the count: a retry would otherwise push it
                         // past zero and the auto-configuration never fires.
                         if let repoId { self.finishRepo(repoId: repoId) }
+                        onFinished?(false)
                     }
                 }
             })
