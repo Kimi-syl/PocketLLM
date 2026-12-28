@@ -334,7 +334,7 @@ struct SettingsView: View {
                 if !speech.lastTestReport.isEmpty {
                     Text(speech.lastTestReport)
                         .font(.caption2.monospaced())
-                        .foregroundStyle(speech.lastTestReport.hasPrefix("OK") ? .secondary : .orange)
+                        .foregroundStyle(speech.lastTestReport.hasPrefix("OK") ? Color.secondary : Color.orange)
                 }
             }
             .padding(.vertical, 4)
