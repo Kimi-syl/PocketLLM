@@ -1,11 +1,15 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: GPL-2.0-or-later
 #
-# Optional helper to stage KRuntime_6_18_4K.framework from a build of
-# Kimi-syl/Kernarium into ios-app/Frameworks/ so PocketLLM can boot a real
-# Linux 6.18 UML guest in-process via KernariumLinuxEngine.
+# Stages KRuntime_6_18_4K.framework and its required @rpath companion frameworks
+# (KosmicKrisp, MesaEGL, MesaGallium) from Kimi-syl/Kernarium into
+# ios-app/Frameworks/ so PocketLLM can boot a real Linux 6.18 UML guest
+# in-process via KernariumLinuxEngine.
 #
 # Usage:
+#   # Default: download pinned release archive from Kimi-syl/Kernarium
+#   ./ios-app/scripts/fetch-kernarium-runtime.sh
+#
 #   # Option A: Copy from a local Kimi-syl/Kernarium build output
 #   ./ios-app/scripts/fetch-kernarium-runtime.sh --from-dir /path/to/Kernarium/.build/kernarium-xcframeworks
 #
@@ -18,29 +22,70 @@ IOS_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 DEST_DIR="$IOS_DIR/Frameworks"
 mkdir -p "$DEST_DIR"
 
-MODE="${1:-}"
+RELEASE_TAG="kernarium-runtime-v65"
+RELEASE_URL="https://github.com/Kimi-syl/Kernarium/releases/download/${RELEASE_TAG}/kernarium-linux-runtime-ios-arm64.zip"
+RELEASE_SHA256="c87e25dddf1ee40a8eebb68af97ba9e668a8d9576f74910ebcb0bc54496c1098"
+
+REQUIRED_FRAMEWORKS=(
+    "KRuntime_6_18_4K.framework"
+    "KosmicKrisp.framework"
+    "MesaEGL.framework"
+    "MesaGallium.framework"
+)
+
+MODE="${1:---from-release}"
 ARG="${2:-}"
 
-copy_framework() {
+copy_frameworks() {
     local src_root="$1"
-    local fw
-    fw="$(find "$src_root" -path "*KRuntime_6_18_4K.xcframework/ios-arm64/KRuntime_6_18_4K.framework" -type d | head -1 || true)"
-    if [ -z "$fw" ]; then
-        fw="$(find "$src_root" -name "KRuntime_6_18_4K.framework" -type d | head -1 || true)"
-    fi
-    if [ -z "$fw" ]; then
-        echo "error: KRuntime_6_18_4K.framework not found under $src_root" >&2
-        exit 1
-    fi
-    rm -rf "$DEST_DIR/KRuntime_6_18_4K.framework"
-    cp -R "$fw" "$DEST_DIR/KRuntime_6_18_4K.framework"
-    echo "Staged $DEST_DIR/KRuntime_6_18_4K.framework"
+    for name in "${REQUIRED_FRAMEWORKS[@]}"; do
+        local base="${name%.framework}"
+        local fw
+        fw="$(find "$src_root" -path "*${base}.xcframework/ios-arm64/${name}" -type d | head -1 || true)"
+        if [ -z "$fw" ]; then
+            fw="$(find "$src_root" -name "${name}" -type d | head -1 || true)"
+        fi
+        if [ -z "$fw" ]; then
+            echo "error: ${name} not found under $src_root" >&2
+            exit 1
+        fi
+        rm -rf "$DEST_DIR/${name}"
+        cp -R "$fw" "$DEST_DIR/${name}"
+        echo "Staged $DEST_DIR/${name}"
+    done
+}
+
+all_present() {
+    for name in "${REQUIRED_FRAMEWORKS[@]}"; do
+        [ -d "$DEST_DIR/${name}" ] || return 1
+    done
+    return 0
 }
 
 case "$MODE" in
+    --from-release)
+        if all_present; then
+            echo "fetch-kernarium-runtime: all 4 runtime frameworks already present in $DEST_DIR"
+            exit 0
+        fi
+        TMP="$(mktemp -d)"
+        trap 'rm -rf "$TMP"' EXIT
+        echo "fetch-kernarium-runtime: downloading ${RELEASE_TAG}..."
+        curl -sSL --fail -o "$TMP/runtime.zip" "$RELEASE_URL"
+        ACTUAL="$(shasum -a 256 "$TMP/runtime.zip" 2>/dev/null || sha256sum "$TMP/runtime.zip")"
+        ACTUAL="${ACTUAL%% *}"
+        if [ "$ACTUAL" != "$RELEASE_SHA256" ]; then
+            echo "fetch-kernarium-runtime: checksum mismatch" >&2
+            echo "  expected $RELEASE_SHA256" >&2
+            echo "  actual   $ACTUAL" >&2
+            exit 1
+        fi
+        unzip -q "$TMP/runtime.zip" -d "$TMP/x"
+        copy_frameworks "$TMP/x"
+        ;;
     --from-dir)
         [ -n "$ARG" ] || { echo "error: --from-dir requires a path" >&2; exit 1; }
-        copy_framework "$ARG"
+        copy_frameworks "$ARG"
         ;;
     --from-gh)
         REPO="${ARG:-Kimi-syl/Kernarium}"
@@ -51,10 +96,10 @@ case "$MODE" in
         [ -n "$RUN_ID" ] || { echo "error: no successful Kernarium CI run found in $REPO" >&2; exit 1; }
         echo "Downloading runtime-xcframeworks from $REPO run #$RUN_ID..."
         gh run download "$RUN_ID" -R "$REPO" -n runtime-xcframeworks -D "$TMP"
-        copy_framework "$TMP"
+        copy_frameworks "$TMP"
         ;;
     *)
-        echo "Usage: $0 [--from-dir PATH | --from-gh Kimi-syl/Kernarium]" >&2
+        echo "Usage: $0 [--from-release | --from-dir PATH | --from-gh Kimi-syl/Kernarium]" >&2
         exit 1
         ;;
 esac

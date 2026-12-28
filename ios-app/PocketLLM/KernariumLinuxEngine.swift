@@ -100,6 +100,21 @@ final class KernariumLinuxEngine: ObservableObject {
 
     private func loadRuntime(at path: String) -> Bool {
         if api != nil { return true }
+        // Pre-load companion @rpath frameworks by explicit path so dlopen works
+        // reliably even inside LiveContainer's guest dyld environment.
+        let fwRoot = URL(fileURLWithPath: path)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        for companion in [
+            "KosmicKrisp.framework/KosmicKrisp",
+            "MesaGallium.framework/MesaGallium",
+            "MesaEGL.framework/MesaEGL",
+        ] {
+            let companionPath = fwRoot.appendingPathComponent(companion).path
+            if FileManager.default.fileExists(atPath: companionPath) {
+                _ = dlopen(companionPath, RTLD_NOW | RTLD_GLOBAL)
+            }
+        }
         guard let handle = dlopen(path, RTLD_NOW | RTLD_LOCAL) else {
             let err = dlerror().map { String(cString: $0) } ?? "dlopen failed"
             DispatchQueue.main.async {

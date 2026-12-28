@@ -10,8 +10,11 @@ struct SettingsView: View {
     @EnvironmentObject var settings: AppSettings
     @EnvironmentObject var speech: PhononTTSEngine
     @EnvironmentObject var localServer: LocalOpenAIServer
+    @StateObject private var voiceCloner = VoiceCloneEngine.shared
     @State private var customTTSURL = ""
     @State private var copiedEndpoint = false
+    @State private var ttsTestText = "PocketLLM is running entirely on this device with on-device speech synthesis."
+    @State private var ttsTestMode: PhononTTSEngine.TestMode = .activeEngine
 
     private var maxTokensBinding: Binding<Double> {
         Binding(
@@ -26,6 +29,7 @@ struct SettingsView: View {
                 inferenceSection
                 localOpenAIServerSection
                 speechSection
+                voiceCloningSection
                 promptSection
                 remoteServerSection
                 accountSection
@@ -246,13 +250,19 @@ struct SettingsView: View {
                             Task { await speech.reloadCurrentBackend() }
                         }
                     ))
+                    Toggle("Direct WAV Playback (Recommended for LiveContainer)", isOn: $speech.preferDirectWAVPlayer)
                     if let ms = speech.lastFirstChunkMilliseconds {
                         LabeledContent("First audio", value: String(format: "%.0f ms", ms))
                     }
                     if let realtime = speech.lastRealtimeFactor {
                         LabeledContent("Speed", value: String(format: "%.1f× real time", realtime))
                     }
-                    if !speech.selectedOption.isPrebundled {
+                    if speech.selectedOption.isPrebundled {
+                        Button("Reinstall & Recompile Prebundled 31M") {
+                            Task { await speech.reinstallPrebundledModel() }
+                        }
+                        .font(.footnote)
+                    } else {
                         Button("Delete downloaded bundle", role: .destructive) {
                             speech.deleteDownloadedModel(speech.selectedOption)
                         }
@@ -284,17 +294,75 @@ struct SettingsView: View {
                 .font(.footnote)
             }
 
-            HStack {
-                Button("Speak a sample") {
-                    speech.speak("PocketLLM is running entirely on this device with on-device speech synthesis.")
+            // Dedicated TTS & Audio Test (replaces the old blind "Speak a sample" button)
+            VStack(alignment: .leading, spacing: 8) {
+                Text("TTS Audio Test")
+                    .font(.subheadline.weight(.semibold))
+                TextField("Test text…", text: $ttsTestText, axis: .vertical)
+                    .lineLimit(2...4)
+                    .font(.callout)
+                Picker("Test Mode", selection: $ttsTestMode) {
+                    ForEach(PhononTTSEngine.TestMode.allCases) { mode in
+                        Text(mode.rawValue).tag(mode)
+                    }
                 }
-                Spacer()
-                Button("Stop") { speech.stop() }
+                .pickerStyle(.menu)
+
+                HStack {
+                    Button {
+                        speech.testSpeech(ttsTestText, mode: ttsTestMode)
+                    } label: {
+                        Label(speech.isSpeaking ? "Speaking…" : "Run Test", systemImage: "speaker.wave.2.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Spacer()
+
+                    Button("Stop") { speech.stop() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+
+                LabeledContent(
+                    "Audio Output",
+                    value: "\(speech.lastOutputRoute) · \(Int((speech.lastOutputVolume * 100).rounded()))%"
+                )
+                .font(.caption)
+                .onAppear { speech.refreshAudioDiagnostics() }
+
+                if !speech.lastTestReport.isEmpty {
+                    Text(speech.lastTestReport)
+                        .font(.caption2.monospaced())
+                        .foregroundStyle(speech.lastTestReport.hasPrefix("OK") ? .secondary : .orange)
+                }
             }
+            .padding(.vertical, 4)
         } header: {
             Text("Speech (TTS)")
         } footer: {
-            Text("Phonon 31M (English, Apache-2.0) is prebundled on the Neural Engine. Additional Phonon 40M multilingual/language Core ML bundles download directly from Hugging Face, or switch to Apple System Voice for all iOS languages.")
+            Text("Phonon 31M (English, Apache-2.0) is prebundled on the Neural Engine with automatic CPU FP32 fallback if ANE produces silence. Direct WAV Playback uses AVAudioPlayer for reliable sound under LiveContainer.")
+                .font(.footnote)
+        }
+    }
+
+    private var voiceCloningSection: some View {
+        Section {
+            NavigationLink {
+                VoiceCloneView()
+            } label: {
+                HStack {
+                    Label("Open Voice Cloning Studio", systemImage: "waveform.and.mic")
+                    Spacer()
+                    Text("\(voiceCloner.profiles.count) saved")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        } header: {
+            Text("Voice Cloning (Separate)")
+        } footer: {
+            Text("Record or import a 5–10 second voice clip and synthesize cloned speech on-device using Pocket-TTS (~229 MB, English) or Qwen3-TTS 0.6B (~1.6 GB, Multilingual) via MLX.")
                 .font(.footnote)
         }
     }
