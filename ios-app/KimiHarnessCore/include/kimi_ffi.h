@@ -12,6 +12,7 @@ typedef struct KimiAgentHandle KimiAgentHandle;
 typedef char *(*KimiCompletionFn)(void *user_ctx, const char *request_json);
 typedef void (*KimiFreeFn)(char *ptr);
 typedef void (*KimiEventFn)(void *user_ctx, const char *event_json);
+typedef char *(*KimiToolFn)(void *user_ctx, const char *tool_name_utf8, const char *args_json_utf8);
 
 KimiAgentHandle *kimi_agent_create(
     const char *workspace_path,
@@ -26,6 +27,13 @@ KimiAgentHandle *kimi_agent_create(
     KimiCompletionFn completion_fn,
     KimiFreeFn free_fn,
     KimiEventFn event_fn
+);
+
+char *kimi_agent_register_host_tools(
+    KimiAgentHandle *handle,
+    const char *tools_json_utf8,
+    const char *disabled_builtins_json_utf8,
+    KimiToolFn tool_fn
 );
 
 char *kimi_agent_update_limits(
@@ -68,6 +76,7 @@ char *kimi_agent_search_history(
     uint32_t limit
 );
 
+const char *kimi_agent_last_error(void);
 void kimi_agent_free_string(char *ptr);
 void kimi_agent_destroy(KimiAgentHandle *handle);
 

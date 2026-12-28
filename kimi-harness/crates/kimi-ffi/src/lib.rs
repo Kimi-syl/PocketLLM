@@ -7,18 +7,45 @@
 //! or `MLXEngine` directly with zero HTTP overhead and real `cached_tokens`
 //! accounting.
 
+use std::cell::RefCell;
 use std::ffi::{CStr, CString};
 use std::os::raw::{c_char, c_void};
 use std::path::Path;
 use std::ptr;
 use std::time::Instant;
 
+thread_local! {
+    static LAST_ERR: RefCell<CString> = RefCell::new(CString::default());
+}
+
+fn set_last_error(msg: impl Into<String>) {
+    let clean = msg.into().replace('\0', " ");
+    LAST_ERR.with(|cell| {
+        *cell.borrow_mut() = CString::new(clean).unwrap_or_default();
+    });
+}
+
+fn clear_last_error() {
+    LAST_ERR.with(|cell| {
+        *cell.borrow_mut() = CString::default();
+    });
+}
+
+/// Returns the last error message recorded on this thread (e.g. when
+/// `kimi_agent_create` returns NULL). Borrowed until the next FFI call.
+#[no_mangle]
+pub extern "C" fn kimi_agent_last_error() -> *const c_char {
+    LAST_ERR.with(|cell| cell.borrow().as_ptr())
+}
+
 use kimi_core::prompt::{estimate_message_tokens, estimate_tokens};
 use kimi_core::{
-    ChatRequest, ChatResponse, Config, Event, HarnessConfig, RouteConfig, ToolCall, Usage,
+    ChatRequest, ChatResponse, Config, Event, HarnessConfig, RouteConfig, ToolCall, ToolSchema,
+    Usage,
 };
 use kimi_engine::{Harness, LocalCompletionBackend, RunOptions};
 use kimi_provider::{Attempt, Completion, ProviderError, ProviderEvent};
+use kimi_tools::ToolOutcome;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -66,6 +93,39 @@ pub type KimiFreeFn = extern "C" fn(ptr: *mut c_char);
 /// Optional live event notification callback (invoked synchronously on the
 /// runner thread with a serialized `Event` JSON string).
 pub type KimiEventFn = extern "C" fn(user_ctx: *mut c_void, event_json: *const c_char);
+
+/// Optional host tool execution callback (invoked synchronously on the runner
+/// thread when the model calls any host-registered tool such as `run_shell`,
+/// `run_code`, `web_search`, `read_url`, `http_request`, `calculate`, etc.).
+///
+/// # Safety contract
+/// - `user_ctx` must remain valid for the lifetime of the `KimiAgentHandle` and
+///   safe to access from the single-writer serialized agent runner queue.
+/// - The returned pointer must either be null or point to a valid, NUL-terminated
+///   UTF-8 JSON string (`{"content": "...", "is_error": false}`) allocated such
+///   that `free_fn` can safely release it.
+pub type KimiToolFn = extern "C" fn(
+    user_ctx: *mut c_void,
+    tool_name_utf8: *const c_char,
+    args_json_utf8: *const c_char,
+) -> *mut c_char;
+
+#[derive(Deserialize)]
+struct HostToolSpec {
+    name: String,
+    description: String,
+    parameters: Value,
+    #[serde(default)]
+    side_effecting: bool,
+}
+
+#[derive(Deserialize)]
+struct HostToolOutcomePayload {
+    #[serde(default)]
+    content: String,
+    #[serde(default)]
+    is_error: bool,
+}
 
 #[derive(Deserialize)]
 struct CallbackResponse {
@@ -293,6 +353,8 @@ impl LocalCompletionBackend for FfiBackend {
 
 pub struct KimiAgentHandle {
     harness: Harness,
+    user_ctx: *mut c_void,
+    free_fn: Option<KimiFreeFn>,
 }
 
 fn ok_json(value: Value) -> *mut c_char {
@@ -336,7 +398,11 @@ fn make_local_config(
     } else {
         reserve_output_tokens.clamp(256, ctx / 2)
     };
-    let max_out = if unlimited { 0 } else { reserve as u32 };
+    let max_out = if unlimited {
+        ctx.min(u32::MAX as usize) as u32
+    } else {
+        reserve as u32
+    };
     let route = RouteConfig {
         name: "on-device".into(),
         base_url: "local://pocketllm".into(),
@@ -394,7 +460,9 @@ pub unsafe extern "C" fn kimi_agent_create(
     free_fn: Option<KimiFreeFn>,
     event_fn: Option<KimiEventFn>,
 ) -> *mut KimiAgentHandle {
+    clear_last_error();
     let Some(workspace) = read_opt_str(workspace_path) else {
+        set_last_error("workspace_path is null or empty");
         return ptr::null_mut();
     };
     let data_dir = read_opt_str(data_dir_path).unwrap_or_else(|| format!("{workspace}/.kimi"));
@@ -411,8 +479,12 @@ pub unsafe extern "C" fn kimi_agent_create(
     cfg.harness.data_dir = data_dir;
     let route = cfg.routes[0].clone();
 
-    let Ok(mut harness) = Harness::from_config(cfg, Path::new(&workspace), None) else {
-        return ptr::null_mut();
+    let mut harness = match Harness::from_config(cfg, Path::new(&workspace), None) {
+        Ok(h) => h,
+        Err(e) => {
+            set_last_error(format!("Harness::from_config failed: {e}"));
+            return ptr::null_mut();
+        }
     };
     harness.set_local_backend(Some(Box::new(FfiBackend {
         route,
@@ -434,7 +506,103 @@ pub unsafe extern "C" fn kimi_agent_create(
         }));
     }
 
-    Box::into_raw(Box::new(KimiAgentHandle { harness }))
+    Box::into_raw(Box::new(KimiAgentHandle {
+        harness,
+        user_ctx,
+        free_fn,
+    }))
+}
+
+/// Register (or replace) host-implemented tools on this agent handle.
+///
+/// `tools_json_utf8` is a JSON array of objects:
+/// `[{"name": "...", "description": "...", "parameters": {...}, "side_effecting": true}]`
+/// `disabled_builtins_json_utf8` (nullable) is a JSON array of built-in tool
+/// names to hide from the model (e.g. when toggled off in the UI).
+#[no_mangle]
+pub unsafe extern "C" fn kimi_agent_register_host_tools(
+    handle: *mut KimiAgentHandle,
+    tools_json_utf8: *const c_char,
+    disabled_builtins_json_utf8: *const c_char,
+    tool_fn: Option<KimiToolFn>,
+) -> *mut c_char {
+    let Some(h) = handle.as_mut() else {
+        return err_json("null handle");
+    };
+    let tools_str = read_opt_str(tools_json_utf8).unwrap_or_else(|| "[]".into());
+    let specs: Vec<HostToolSpec> = match serde_json::from_str(&tools_str) {
+        Ok(v) => v,
+        Err(e) => return err_json(format!("invalid host tools JSON: {e}")),
+    };
+    let disabled: Vec<String> = match read_opt_str(disabled_builtins_json_utf8) {
+        Some(s) => match serde_json::from_str(&s) {
+            Ok(v) => v,
+            Err(e) => return err_json(format!("invalid disabled_builtins JSON: {e}")),
+        },
+        None => Vec::new(),
+    };
+
+    h.harness.tools.clear_host_tools();
+    for name in &disabled {
+        h.harness.tools.unregister_tool(name);
+    }
+
+    let mut registered: Vec<String> = Vec::new();
+    for spec in specs {
+        let name = spec.name.clone();
+        if name.is_empty() || name == "update_state" {
+            continue;
+        }
+        let schema = ToolSchema::new(spec.name, spec.description, spec.parameters);
+        h.harness
+            .tools
+            .register_host_tool(schema, spec.side_effecting);
+        registered.push(name);
+    }
+
+    if let Some(cb) = tool_fn {
+        // Safety: The caller guarantees `user_ctx` outlives `KimiAgentHandle`
+        // and all calls are serialized on the host's single-writer agent queue
+        // (same ownership contract as `FfiBackend`).
+        struct SendCtx(*mut c_void);
+        unsafe impl Send for SendCtx {}
+        let ctx_wrap = SendCtx(h.user_ctx);
+        let free_fn = h.free_fn;
+        h.harness
+            .tools
+            .set_host_tool_executor(Some(Box::new(move |name: &str, args_json: &str| {
+                let _ = &ctx_wrap;
+                let Ok(c_name) = CString::new(name.replace('\0', "")) else {
+                    return ToolOutcome::error("invalid tool name");
+                };
+                let Ok(c_args) = CString::new(args_json.replace('\0', "")) else {
+                    return ToolOutcome::error("invalid tool args");
+                };
+                let raw = cb(ctx_wrap.0, c_name.as_ptr(), c_args.as_ptr());
+                if raw.is_null() {
+                    return ToolOutcome::error(format!("host tool '{name}' returned null"));
+                }
+                // Safety: `KimiToolFn` contract requires a NUL-terminated C string.
+                let text = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+                if let Some(free) = free_fn {
+                    free(raw);
+                }
+                match serde_json::from_str::<HostToolOutcomePayload>(&text) {
+                    Ok(payload) => ToolOutcome {
+                        content: payload.content,
+                        is_error: payload.is_error,
+                    },
+                    Err(_) => ToolOutcome::success(text),
+                }
+            })));
+    } else {
+        h.harness.tools.set_host_tool_executor(None);
+    }
+
+    ok_json(json!({
+        "registered": registered,
+        "all_tools": h.harness.tools.tool_names(),
+    }))
 }
 
 /// Update the active model label or context budget on an existing handle.
@@ -455,7 +623,11 @@ pub unsafe extern "C" fn kimi_agent_update_limits(
     } else {
         (reserve_output_tokens as usize).clamp(256, ctx / 2)
     };
-    let max_out = if unlimited { 0 } else { reserve as u32 };
+    let max_out = if unlimited {
+        ctx.min(u32::MAX as usize) as u32
+    } else {
+        reserve as u32
+    };
     h.harness.config.harness.max_context_tokens = ctx;
     h.harness.config.harness.reserve_output_tokens = reserve;
     h.harness.config.harness.max_output_tokens = max_out;
@@ -741,6 +913,96 @@ mod tests {
             kimi_agent_free_string(raw_compact);
             assert_eq!(compact_val["ok"], true);
             assert_eq!(compact_val["data"]["epoch"], 2);
+
+            kimi_agent_destroy(h);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    extern "C" fn fake_host_tool(
+        _ctx: *mut c_void,
+        name_ptr: *const c_char,
+        args_ptr: *const c_char,
+    ) -> *mut c_char {
+        let name = unsafe { CStr::from_ptr(name_ptr) }.to_string_lossy();
+        let args = unsafe { CStr::from_ptr(args_ptr) }.to_string_lossy();
+        let out = json!({
+            "content": format!("ran {name} with {args}"),
+            "is_error": false
+        });
+        CString::new(out.to_string()).unwrap().into_raw()
+    }
+
+    #[test]
+    fn ffi_registers_and_executes_host_tools() {
+        let dir = std::env::temp_dir().join(format!("kimi_ffi_host_tools_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = dir.join(".kimi");
+        let c_ws = CString::new(dir.to_string_lossy().as_ref()).unwrap();
+        let c_data = CString::new(data.to_string_lossy().as_ref()).unwrap();
+        let c_model = CString::new("Qwen4-35B-A3B").unwrap();
+        let tools_json = json!([
+            {
+                "name": "run_shell",
+                "description": "Kernarium Linux / POSIX shell",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"command": {"type": "string"}},
+                    "required": ["command"],
+                    "additionalProperties": false
+                },
+                "side_effecting": true
+            },
+            {
+                "name": "web_search",
+                "description": "Search the web",
+                "parameters": {
+                    "type": "object",
+                    "properties": {"query": {"type": "string"}},
+                    "required": ["query"],
+                    "additionalProperties": false
+                },
+                "side_effecting": false
+            }
+        ])
+        .to_string();
+        let c_tools = CString::new(tools_json).unwrap();
+
+        unsafe {
+            let h = kimi_agent_create(
+                c_ws.as_ptr(),
+                c_data.as_ptr(),
+                c_model.as_ptr(),
+                16384,
+                0,
+                3000,
+                4,
+                75,
+                ptr::null_mut(),
+                fake_complete,
+                Some(fake_free),
+                None,
+            );
+            assert!(!h.is_null());
+
+            let raw = kimi_agent_register_host_tools(
+                h,
+                c_tools.as_ptr(),
+                ptr::null(),
+                Some(fake_host_tool),
+            );
+            let reg_val: Value =
+                serde_json::from_str(&CStr::from_ptr(raw).to_string_lossy()).unwrap();
+            kimi_agent_free_string(raw);
+            assert_eq!(reg_val["ok"], true, "{reg_val}");
+
+            let outcome = (*h)
+                .harness
+                .tools
+                .execute("run_shell", "{\"command\":\"uname -a\"}", "s1");
+            assert!(!outcome.is_error);
+            assert!(outcome.content.contains("ran run_shell"));
 
             kimi_agent_destroy(h);
         }

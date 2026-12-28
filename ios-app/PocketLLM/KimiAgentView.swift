@@ -14,12 +14,18 @@ struct KimiAgentView: View {
     @ObservedObject private var agent = KimiAgentEngine.shared
     @ObservedObject private var local = LocalEngine.shared
     @ObservedObject private var bg = AgentBackgroundCoordinator.shared
+    @ObservedObject private var linux = KernariumLinuxEngine.shared
     @EnvironmentObject var settings: AppSettings
 
     @State private var taskText = ""
     @State private var searchQuery = ""
     @State private var showHistory = false
+    @State private var showTerminal = false
+    @State private var showToolsList = false
     @State private var showToolRouter = false
+    @State private var customImageRef = ""
+    @State private var shellInput = ""
+    @State private var shellTranscript = "$ uname -a\nReady. Commands run in Kernarium Linux 6.18 when booted, or POSIX Mini-Shell (0 MB RAM) over Documents/AgentWorkspace."
     @State private var routerInput = ""
     @State private var routerEnabled: Set<String> = Set(Self.agentKitTools)
     @State private var routerResult: String?
@@ -27,6 +33,10 @@ struct KimiAgentView: View {
     private static let agentKitTools = [
         "web_search", "read_url", "calculate", "datetime", "run_code", "write_file"
     ]
+
+    private var activeToolCount: Int {
+        AgentToolExecutor.catalog.filter { $0.id == "update_state" || !settings.disabledAgentTools.contains($0.id) }.count
+    }
 
     private var maxTokensBinding: Binding<Double> {
         Binding(
@@ -168,7 +178,148 @@ struct KimiAgentView: View {
                     }
                 }
 
-                Section("AgentKit ToolRouter") {
+                Section("Linux Environment (Kernarium)") {
+                    HStack {
+                        Text("Shell Backend")
+                            .font(.caption)
+                        Spacer()
+                        Text(linux.isRunning ? "Linux 6.18 VM" : "POSIX Mini-Shell")
+                            .font(.caption.monospaced().weight(.semibold))
+                            .foregroundStyle(linux.isRunning ? .green : .secondary)
+                    }
+                    HStack {
+                        Text("Kernarium Runtime")
+                            .font(.caption)
+                        Spacer()
+                        Text(linux.state.rawValue)
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(linux.runtimeAvailable ? .primary : .secondary)
+                    }
+                    Picker("Guest RAM", selection: $linux.guestMemoryMB) {
+                        Text("64 MB").tag(64)
+                        Text("128 MB (8 GB iPad)").tag(128)
+                        Text("256 MB").tag(256)
+                        Text("512 MB").tag(512)
+                    }
+                    .font(.caption)
+
+                    if !linux.installedImages.isEmpty {
+                        Picker("Rootfs Image", selection: $linux.selectedImageName) {
+                            ForEach(linux.installedImages, id: \.lastPathComponent) { url in
+                                Text(url.lastPathComponent).tag(url.lastPathComponent)
+                            }
+                        }
+                        .font(.caption)
+                    }
+
+                    HStack(spacing: 8) {
+                        if linux.isRunning {
+                            Button("Suspend") { linux.quiesceForBackground() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                            Button("Stop", role: .destructive) { linux.stop() }
+                                .buttonStyle(.bordered)
+                                .controlSize(.small)
+                        } else if linux.state == .quiesced {
+                            Button("Resume VM") { linux.resumeFromBackground() }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                        } else {
+                            Button("Boot Linux 6.18") { linux.boot() }
+                                .buttonStyle(.borderedProminent)
+                                .controlSize(.small)
+                                .disabled(!linux.runtimeAvailable || linux.installedImages.isEmpty || linux.state == .booting)
+                        }
+                        Button(showTerminal ? "Hide Shell" : "Open Shell") {
+                            showTerminal.toggle()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    // 1-click OCI/Docker arm64 image pulls (referencing Kimi-syl/Kernarium DockerPull)
+                    VStack(alignment: .leading, spacing: 6) {
+                        Text("Pull Small arm64 Linux Image (OCI)")
+                            .font(.caption.weight(.semibold))
+                        ForEach(KernariumDockerPull.presets, id: \.ref) { preset in
+                            Button {
+                                linux.pullOCIImage(preset.ref)
+                            } label: {
+                                VStack(alignment: .leading, spacing: 1) {
+                                    Text(preset.label)
+                                        .font(.caption.weight(.medium))
+                                    Text(preset.note)
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .disabled(linux.isPullingImage)
+                        }
+                        HStack {
+                            TextField("docker pull alpine:latest", text: $customImageRef)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.caption)
+                                .autocorrectionDisabled()
+                                .textInputAutocapitalization(.never)
+                            Button("Pull") {
+                                let ref = customImageRef
+                                customImageRef = ""
+                                linux.pullOCIImage(ref)
+                            }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                            .disabled(linux.isPullingImage || customImageRef.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        }
+                        if linux.isPullingImage || !linux.pullStatus.isEmpty {
+                            Text(linux.pullStatus)
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                        if let err = linux.lastError {
+                            Text(err)
+                                .font(.caption2)
+                                .foregroundStyle(.orange)
+                        }
+                    }
+                    Text("Uses Kimi-syl/Kernarium KRuntime_6_18_4K.framework when embedded; automatically runs 35+ POSIX commands & JS in-process with 0 MB extra RAM otherwise.")
+                        .font(.caption2)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("Agent Tools (\(activeToolCount)/\(AgentToolExecutor.catalog.count))") {
+                    DisclosureGroup("Configure All \(AgentToolExecutor.catalog.count) Tools", isExpanded: $showToolsList) {
+                        ForEach(["Linux & Code", "Web & Network", "Compute & Device", "Workspace Files", "Session Memory"], id: \.self) { category in
+                            Text(category)
+                                .font(.caption2.weight(.semibold))
+                                .foregroundStyle(.secondary)
+                                .padding(.top, 4)
+                            ForEach(AgentToolExecutor.catalog.filter { $0.category == category }) { tool in
+                                Toggle(isOn: Binding(
+                                    get: { tool.id == "update_state" || !settings.disabledAgentTools.contains(tool.id) },
+                                    set: { enabled in
+                                        guard tool.id != "update_state" else { return }
+                                        if enabled {
+                                            settings.disabledAgentTools.remove(tool.id)
+                                        } else {
+                                            settings.disabledAgentTools.insert(tool.id)
+                                        }
+                                        agent.syncToolRegistry()
+                                    }
+                                )) {
+                                    VStack(alignment: .leading, spacing: 1) {
+                                        Text(tool.id)
+                                            .font(.caption.monospaced().weight(.medium))
+                                        Text(tool.summary)
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .disabled(tool.id == "update_state")
+                            }
+                        }
+                    }
+                    .font(.footnote)
+
                     DisclosureGroup("Inspect Kotlin ToolRouter", isExpanded: $showToolRouter) {
                         TextField("e.g. What is 23*7+4?", text: $routerInput)
                             .textFieldStyle(.roundedBorder)
@@ -215,6 +366,7 @@ struct KimiAgentView: View {
                             .background(Color.red.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                     }
                     capsuleCard
+                    if showTerminal { miniTerminalCard }
                     outputCard
                     composerCard
                     if showHistory { historyCard }
@@ -230,6 +382,12 @@ struct KimiAgentView: View {
                         agent.compactNow(reason: "manual")
                     }
                     .disabled(agent.activeSessionId == nil || agent.isRunning)
+
+                    Button {
+                        showTerminal.toggle()
+                    } label: {
+                        Image(systemName: "terminal")
+                    }
 
                     Button {
                         showHistory.toggle()
@@ -265,6 +423,60 @@ struct KimiAgentView: View {
             metricTile("DFlash", local.usingDFlash ? String(format: "ON (%.2f×)", local.lastDraftAcceptLen) : "off")
             metricTile("Live Act.", bg.liveActivityActive ? "ON" : "idle")
             metricTile("BG Task", bg.backgroundTaskActive ? (bg.keepAliveAudioActive ? "Task+Audio" : "Task") : "idle")
+            metricTile("Tools", "\(activeToolCount) active")
+            metricTile("Shell", linux.isRunning ? "Linux 6.18" : "POSIX 0M")
+        }
+    }
+
+    private var miniTerminalCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(linux.isRunning ? "Kernarium Linux 6.18 Shell" : "POSIX Mini-Shell (/workspace)", systemImage: "terminal")
+                    .font(.headline)
+                Spacer()
+                Button("Clear") { shellTranscript = "" }
+                    .font(.caption)
+            }
+            ScrollView {
+                Text(linux.isRunning && !linux.consoleLog.isEmpty ? linux.consoleLog : shellTranscript)
+                    .font(.caption.monospaced())
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .frame(minHeight: 110, maxHeight: 220)
+            .padding(8)
+            .background(Color.black.opacity(0.06), in: RoundedRectangle(cornerRadius: 8))
+
+            HStack {
+                TextField("ls -la, uname -a, js -e '2+2', curl -I https://example.com", text: $shellInput)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.caption.monospaced())
+                    .autocorrectionDisabled()
+                    .textInputAutocapitalization(.never)
+                    .onSubmit { runShellSnippet() }
+                Button("Run") { runShellSnippet() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(shellInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(12)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
+    }
+
+    private func runShellSnippet() {
+        let cmd = shellInput.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !cmd.isEmpty else { return }
+        shellInput = ""
+        DispatchQueue.global(qos: .userInitiated).async {
+            let res = AgentToolExecutor.shared.runInteractiveShell(cmd)
+            let entry = "\n$ \(cmd)\n\(res.output.isEmpty ? "(exit \(res.exitCode))" : res.output)"
+            DispatchQueue.main.async {
+                shellTranscript.append(entry)
+                if shellTranscript.count > 16_000 {
+                    shellTranscript = String(shellTranscript.suffix(12_000))
+                }
+            }
         }
     }
 

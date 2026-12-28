@@ -12,5 +12,6 @@ crate-type = ["staticlib", "rlib"]
 kimi-core = { path = "../kimi-core" }
 kimi-engine = { path = "../kimi-engine" }
 kimi-provider = { path = "../kimi-provider" }
+kimi-tools = { path = "../kimi-tools" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
