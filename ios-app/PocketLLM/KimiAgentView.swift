@@ -10,6 +10,9 @@ struct KimiAgentView: View {
     #if POCKETMOE_STANDALONE
     @AppStorage("settings.standalonePocketMoE") private var standalone = false
     @AppStorage("settings.fixedPocketDraft") private var fixedDraft = false
+    @ObservedObject private var packStore = ModelStore.shared
+    @State private var packing = false
+    @State private var packStatus = ""
     #endif
     @ObservedObject private var agent = KimiAgentEngine.shared
     @ObservedObject private var local = LocalEngine.shared
@@ -64,6 +67,28 @@ struct KimiAgentView: View {
                     #if POCKETMOE_STANDALONE
                     Toggle("Standalone PocketMoE (Experimental)", isOn: $standalone)
                     if standalone {
+                        if let source = packStore.optimisedQwen4URL {
+                            if FileManager.default.fileExists(atPath: source.deletingPathExtension().appendingPathExtension("pmoe").path) {
+                                Text("Packed experts available. Reload shard 1 to use them with shard 2.")
+                                    .font(.caption)
+                            } else {
+                                Button(packing ? "Packing and verifying…" : "Pack Qwen4 experts for faster reads") {
+                                    packing = true
+                                    packStatus = "Keep the app open while packing."
+                                    DispatchQueue.global(qos: .utility).async {
+                                        let result = PocketMoEEngine.packExperts(source)
+                                        DispatchQueue.main.async {
+                                            packStatus = result
+                                            packing = false
+                                        }
+                                    }
+                                }
+                                .disabled(packing)
+                                Text("Uses about 11 GB of additional storage. Both original shards stay on this iPad.")
+                                    .font(.caption2)
+                                if !packStatus.isEmpty { Text(packStatus).font(.caption) }
+                            }
+                        }
                         Text("Reload a two-shard Qwen4 text model to run the standalone Rust + Metal engine with batched DFlash2 and disk-backed epoch checkpoints. Vision models stay on llama.cpp.")
                             .font(.caption2)
                             .foregroundStyle(.secondary)

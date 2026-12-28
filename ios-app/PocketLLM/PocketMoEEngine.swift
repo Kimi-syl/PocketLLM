@@ -20,6 +20,21 @@ final class PocketMoEEngine {
         ])
     }
 
+    static func packExperts(_ source: URL) -> String {
+        let destination = source.deletingPathExtension().appendingPathExtension("pmoe")
+        do {
+            let size = try source.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+            let volume = try source.deletingLastPathComponent().resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+            if let free = volume.volumeAvailableCapacityForImportantUsage, free < Int64(size) + 536870912 {
+                return "Free at least \(ByteCountFormatter.string(fromByteCount: Int64(size) + 536870912, countStyle: .file)) before packing."
+            }
+        } catch { return error.localizedDescription }
+        guard pmoe_pack(source.path, destination.path) == PMOE_OK else {
+            return Self.error().localizedDescription
+        }
+        return "Verified. Reload shard 1 to use packed experts."
+    }
+
     init(url: URL, draft: URL?, context: Int, cacheMiB: Int, draftMax: Int) throws {
         let filename = url.lastPathComponent
         guard filename.hasSuffix("-00001-of-00002.gguf") else {
@@ -142,7 +157,8 @@ final class PocketMoEEngine {
                     appLog("layer=\(layer) total_us=\(row.total_us) io_us=\(row.read_us) metal_us=\(row.metal_us) hits=\(row.hits)/\(row.requests) prefetch_hits=\(row.prefetch_hits)/\(row.prefetched) free_bytes=\(row.free_bytes)", source: "PocketMoE")
                 }
             }
-            appLog("epoch=\(stats.epoch) cached=\(stats.cached) tokens=\(stats.generated) accepted=\(stats.accepted)/\(stats.proposed) decode_us=\(stats.decode_us)", source: "PocketMoE")
+            let rate = stats.decode_us > 0 ? Double(stats.generated) * 1_000_000 / Double(stats.decode_us) : 0
+            appLog("epoch=\(stats.epoch) cached=\(stats.cached) tokens=\(stats.generated) accepted=\(stats.accepted)/\(stats.proposed) decode_us=\(stats.decode_us) decode_tok_s=\(String(format: "%.2f", rate))", source: "PocketMoE")
         }
         let snapshot = stats
         DispatchQueue.main.async { LocalEngine.shared.publishPocketStats(snapshot) }
