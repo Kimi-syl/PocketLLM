@@ -229,6 +229,8 @@ final class KernariumLinuxEngine: ObservableObject {
             }
         }
         let sessionRecURL = overlaysDir.appendingPathComponent("session-record.json")
+        // Remove any previous session record so error reporting only reflects this boot attempt.
+        try? FileManager.default.removeItem(at: sessionRecURL)
         // Kernarium enforces `guest_memory_minimum_mib = 512` and `guest_memory_step_mib = 64`.
         let clampedMB = max(512, min(2048, guestMemoryMB))
         let memMB = UInt32(((clampedMB + 63) / 64) * 64)
@@ -248,29 +250,25 @@ final class KernariumLinuxEngine: ObservableObject {
         #endif
 
         // `runtimeRun(view, boot)` rejects `view == nullptr` with `-1` (`-UML_EMULATOR_INVALID_ARGUMENT`).
-        // Allocate and retain a lightweight offscreen MTKView on the main thread while keeping GPU held idle.
-        let metalView: MTKView = {
-            if Thread.isMainThread {
-                let v = self.headlessMetalView ?? MTKView(
-                    frame: CGRect(x: 0, y: 0, width: 640, height: 480),
-                    device: MTLCreateSystemDefaultDevice()
-                )
-                v.isPaused = true
-                v.enableSetNeedsDisplay = true
-                self.headlessMetalView = v
-                return v
-            }
-            return DispatchQueue.main.sync {
-                let v = self.headlessMetalView ?? MTKView(
-                    frame: CGRect(x: 0, y: 0, width: 640, height: 480),
-                    device: MTLCreateSystemDefaultDevice()
-                )
-                v.isPaused = true
-                v.enableSetNeedsDisplay = true
-                self.headlessMetalView = v
-                return v
-            }
-        }()
+        // Allocate and retain a lightweight offscreen MTKView with explicit drawable size on the
+        // main thread while keeping GPU held idle.
+        let makeOffscreenView: () -> MTKView = {
+            let v = self.headlessMetalView ?? MTKView(
+                frame: CGRect(x: 0, y: 0, width: 640, height: 480),
+                device: MTLCreateSystemDefaultDevice()
+            )
+            v.isPaused = true
+            v.enableSetNeedsDisplay = true
+            v.autoResizeDrawable = false
+            v.contentScaleFactor = 1.0
+            v.drawableSize = CGSize(width: 640, height: 480)
+            v.layoutIfNeeded()
+            self.headlessMetalView = v
+            return v
+        }
+        let metalView: MTKView = Thread.isMainThread
+            ? makeOffscreenView()
+            : DispatchQueue.main.sync { makeOffscreenView() }
 
         consoleLock.lock()
         consoleBuffer = ""
