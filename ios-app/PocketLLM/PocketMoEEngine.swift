@@ -217,12 +217,20 @@ final class PocketMoEEngine {
         sink.flush(final: true)
         if let failure { appLog(failure, source: "PocketMoE") }
         if status == PMOE_OK {
+            var demandLoads: UInt64 = 0
+            var speculativeLoads: UInt64 = 0
+            var predictionHits: UInt64 = 0
             for layer in UInt32(0)..<40 {
                 var row = PmoeLayer()
                 if pmoe_layer(handle, layer, &row) == PMOE_OK {
+                    demandLoads += row.requests - min(row.requests, row.hits)
+                    speculativeLoads += row.prefetched
+                    predictionHits += row.prefetch_hits
                     appLog("layer=\(layer) total_us=\(row.total_us) io_us=\(row.read_us) metal_us=\(row.metal_us) hits=\(row.hits)/\(row.requests) prefetch_hits=\(row.prefetch_hits)/\(row.prefetched) free_bytes=\(row.free_bytes)", source: "PocketMoE")
                 }
             }
+            // Lookahead is issued by the preceding layer. Compare totals across layers.
+            appLog("cache_mib=\(cacheMiB) demand_loads=\(demandLoads) speculative_loads=\(speculativeLoads) prediction_hits=\(predictionHits)", source: "PocketMoE")
             let rate = stats.decode_us > 0 ? Double(stats.generated) * 1_000_000 / Double(stats.decode_us) : 0
             appLog("epoch=\(stats.epoch) cached=\(stats.cached) tokens=\(stats.generated) accepted=\(stats.accepted)/\(stats.proposed) decode_us=\(stats.decode_us) decode_tok_s=\(String(format: "%.2f", rate))", source: "PocketMoE")
         }
