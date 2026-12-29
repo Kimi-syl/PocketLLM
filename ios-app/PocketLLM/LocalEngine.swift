@@ -170,7 +170,7 @@ final class LocalEngine: ObservableObject {
                 activeLazyMode = false
                 lastCachedTokens = 0
                 let packedTag = engine.isPacked ? " · Packed .pmoe" : ""
-                state = "\(loadedModelName) · PocketMoE Metal\(packedTag) · ctx \(engine.capacity) · greedy"
+                state = "\(loadedModelName) · PocketMoE Metal\(packedTag) · cache \(engine.cacheMiB)M · ctx \(engine.capacity) · greedy"
             } catch {
                 releaseSecurityScope()
                 state = "PocketMoE load failed: \(error.localizedDescription)"

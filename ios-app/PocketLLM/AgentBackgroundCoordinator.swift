@@ -102,6 +102,25 @@ final class AgentBackgroundCoordinator: ObservableObject {
     private func installLifecycleAndPressureObservers() {
         let nc = NotificationCenter.default
 
+        #if POCKETMOE_STANDALONE
+        // Stop commits before iPadOS restricts GPU access. CPU fallback can
+        // use the existing shared weights while the app has execution time.
+        let syncAppState = {
+            pmoe_set_background(UIApplication.shared.applicationState == .background ? 1 : 0)
+        }
+        if Thread.isMainThread {
+            syncAppState()
+        } else {
+            DispatchQueue.main.async(execute: syncAppState)
+        }
+        observers.append(nc.addObserver(
+            forName: UIApplication.willResignActiveNotification, object: nil, queue: .main
+        ) { _ in pmoe_set_background(1) })
+        observers.append(nc.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { _ in pmoe_set_background(0) })
+        #endif
+
         observers.append(nc.addObserver(
             forName: UIApplication.didEnterBackgroundNotification,
             object: nil,
@@ -109,6 +128,7 @@ final class AgentBackgroundCoordinator: ObservableObject {
         ) { [weak self] _ in
             guard let self else { return }
             #if POCKETMOE_STANDALONE
+            pmoe_set_background(1)
             // Queue a non-destructive checkpoint instead of stopping an active turn
             // so backgrounded runs with keep-alive audio keep generating until real expiration.
             LocalEngine.shared.checkpointPocketMoEIfIdle()

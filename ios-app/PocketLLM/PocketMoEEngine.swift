@@ -110,7 +110,8 @@ final class PocketMoEEngine {
             self.cacheMiB = cacheMiB
         } else {
             let freeMB = Int(os_proc_available_memory() / (1024 * 1024))
-            self.cacheMiB = min(2560, max(512, freeMB - 2000))
+            // Keep >= 2.4 GB headroom for dense weights, KV pages, and iPadOS.
+            self.cacheMiB = min(2816, max(512, freeMB - 2400))
         }
         self.draftName = draft?.lastPathComponent
         let firstPath = strdup(file.path)
@@ -217,6 +218,14 @@ final class PocketMoEEngine {
         sink.flush(final: true)
         if let failure { appLog(failure, source: "PocketMoE") }
         if status == PMOE_OK {
+            var profile = PmoeProfile()
+            if pmoe_profile(handle, &profile) == PMOE_OK {
+                appLog("prompt=\(stats.prompt) cached=\(stats.cached) prefill_us=\(stats.prefill_us) first_token_us=\(stats.first_token_us) prefill_commands=\(profile.prefill_commands) prefill_gpu_us=\(profile.prefill_gpu_us)", source: "PocketMoE")
+                appLog("decode_commands=\(profile.decode_commands) gpu_us=\(profile.decode_gpu_us) dispatch_us=\(profile.decode_dispatch_us) attention_us=\(profile.decode_attention_us) expert_us=\(profile.decode_expert_us) expert_ready_us=\(profile.decode_ready_us) gpu_failures=\(profile.failures)", source: "PocketMoE")
+                if profile.failures > 0, let diagnostic = pmoe_gpu_diagnostic() {
+                    appLog("Recovered on CPU. Last Metal failure \(String(cString: diagnostic))", source: "PocketMoE")
+                }
+            }
             var demandLoads: UInt64 = 0
             var speculativeLoads: UInt64 = 0
             var predictionHits: UInt64 = 0

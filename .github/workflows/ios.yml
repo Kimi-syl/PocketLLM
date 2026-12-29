@@ -45,7 +45,7 @@ env:
   # and `mtmd_helper_init_opt_default()`.
   LLAMA_COMMIT: 9835ebd03ce75497e8c6ab04397d1ef4a5c47ebe
   # Standalone Rust + Metal Qwen4/DFlash2 engine pinned to an audited commit SHA.
-  POCKETMOE_COMMIT: 8134f105e8ba66ca5db34ca8b5625375d86e328f
+  POCKETMOE_COMMIT: f053fc439e06dd21c956149be4db88205fc728d0
   # Image generation engine. Pinned like llama.cpp so both platforms
   # build the same code.
   # e6370bf093c = upstream "perf: avoid redundant MOSS QKV and value layout

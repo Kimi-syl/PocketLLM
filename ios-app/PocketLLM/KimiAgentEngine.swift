@@ -92,6 +92,11 @@ final class KimiAgentEngine: ObservableObject {
     private var onChatToken: ((String) -> Void)?
     private var onChatToolActivity: ((String) -> Void)?
     private var onChatComplete: ((ChatTurnOutcome) -> Void)?
+    /// Preserves raw model-generated assistant output keyed by canonicalized
+    /// `(cleanedContent, toolCalls)` so multi-turn agent prompts replay
+    /// byte-identical assistant tokens and hit PocketMoE / llama.cpp prefix cache.
+    private var rawAssistantCache: [String: String] = [:]
+    private var rawAssistantOrder: [String] = []
 
     /// Workspace lives inside Documents/AgentWorkspace so iPad Files app can inspect/edit it.
     let workspaceURL: URL
@@ -251,6 +256,10 @@ final class KimiAgentEngine: ObservableObject {
     /// Starts a fresh main-chat agent session and clears the KV cache.
     func resetChatSession() {
         chatSessionId = nil
+        callbackLock.lock()
+        rawAssistantCache.removeAll()
+        rawAssistantOrder.removeAll()
+        callbackLock.unlock()
         LocalEngine.shared.clearKVCache()
     }
 
@@ -645,16 +654,23 @@ final class KimiAgentEngine: ObservableObject {
             if role == "system" && !injectedTools && !toolBlock.isEmpty {
                 content = content + "\n\n" + toolBlock
                 injectedTools = true
-            } else if role == "assistant",
-                      let toolCalls = msg["tool_calls"] as? [[String: Any]],
-                      !toolCalls.isEmpty {
-                let serialized = toolCalls.compactMap { tc -> String? in
-                    guard let fn = tc["function"] as? [String: Any],
-                          let name = fn["name"] as? String,
-                          let args = fn["arguments"] as? String else { return nil }
-                    return "<tool_call>\n{\"name\":\"\(name)\",\"arguments\":\(args)}\n</tool_call>"
-                }.joined(separator: "\n")
-                content = content.isEmpty ? serialized : (content + "\n" + serialized)
+            } else if role == "assistant" {
+                let toolCalls = msg["tool_calls"] as? [[String: Any]]
+                let key = Self.assistantCacheKey(content: content, toolCalls: toolCalls)
+                callbackLock.lock()
+                let rawHit = rawAssistantCache[key]
+                callbackLock.unlock()
+                if let rawHit {
+                    content = rawHit
+                } else if let toolCalls, !toolCalls.isEmpty {
+                    let serialized = toolCalls.compactMap { tc -> String? in
+                        guard let fn = tc["function"] as? [String: Any],
+                              let name = fn["name"] as? String,
+                              let args = fn["arguments"] as? String else { return nil }
+                        return "<tool_call>\n{\"name\":\"\(name)\",\"arguments\":\(args)}\n</tool_call>"
+                    }.joined(separator: "\n")
+                    content = content.isEmpty ? serialized : (content + "\n" + serialized)
+                }
             } else if role == "tool" {
                 let name = (msg["name"] as? String) ?? "tool"
                 content = "<tool_response name=\"\(name)\">\n\(content)\n</tool_response>"
@@ -706,6 +722,17 @@ final class KimiAgentEngine: ObservableObject {
         }
 
         let (cleanedText, parsedCalls) = Self.extractToolCalls(from: result.text)
+        let cacheKey = Self.assistantCacheKey(content: cleanedText, toolCalls: parsedCalls.isEmpty ? nil : parsedCalls)
+        callbackLock.lock()
+        if rawAssistantCache[cacheKey] == nil {
+            rawAssistantOrder.append(cacheKey)
+            if rawAssistantOrder.count > 64 {
+                let evicted = rawAssistantOrder.removeFirst()
+                rawAssistantCache.removeValue(forKey: evicted)
+            }
+        }
+        rawAssistantCache[cacheKey] = result.text
+        callbackLock.unlock()
         let finishReason = parsedCalls.isEmpty ? "stop" : "tool_calls"
         if !parsedCalls.isEmpty {
             let names = parsedCalls.compactMap { ($0["function"] as? [String: Any])?["name"] as? String }
@@ -734,6 +761,20 @@ final class KimiAgentEngine: ObservableObject {
             "finish_reason": finishReason,
             "context_overflow": false,
         ])
+    }
+
+    private static func assistantCacheKey(content: String, toolCalls: [[String: Any]]?) -> String {
+        let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let toolCalls, !toolCalls.isEmpty else {
+            return "text:\(trimmed)"
+        }
+        let callsSig = toolCalls.compactMap { tc -> String? in
+            guard let fn = tc["function"] as? [String: Any],
+                  let name = fn["name"] as? String else { return nil }
+            let args = (fn["arguments"] as? String) ?? ""
+            return "\(name)=\(args)"
+        }.joined(separator: "|")
+        return "tc:\(trimmed)\u{1F}\(callsSig)"
     }
 
     private static func renderToolBlock(tools: [[String: Any]]) -> String {
