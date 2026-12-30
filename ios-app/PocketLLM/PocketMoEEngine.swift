@@ -1,14 +1,18 @@
 #if POCKETMOE_STANDALONE
 import Foundation
-import os
+import UIKit
 
 /// Owns one synchronous Rust session. The queue serializes all access except
-/// cancellation, which sets an atomic flag in the C interface.
+/// cancellation and pressure notices, both safe during active generation.
 final class PocketMoEEngine {
     private let handle: OpaquePointer
     private let queue = DispatchQueue(label: "ai.pocketllm.pocketmoe", qos: .userInitiated)
     let capacity: Int
     let cacheMiB: Int
+    private var memoryObserver: NSObjectProtocol?
+    private let probeLock = NSLock()
+    private var requestedProbe: UUID?
+    private var executingProbe = false
     let draftName: String?
     let isPacked: Bool
 
@@ -106,13 +110,10 @@ final class PocketMoEEngine {
         var directory = state
         try directory.setResourceValues(excluded)
         self.capacity = min(max(context, 1024), 98304)
-        if cacheMiB > 0 {
-            self.cacheMiB = cacheMiB
-        } else {
-            let freeMB = Int(os_proc_available_memory() / (1024 * 1024))
-            // Keep >= 2.4 GB headroom for dense weights, KV pages, and iPadOS.
-            self.cacheMiB = min(2816, max(512, freeMB - 2400))
-        }
+        // The Rust budget is sampled after loading the dense and draft
+        // weights, and again as KV pages grow. A minimal ring is required
+        // even when the llama.cpp cache preference is Off.
+        self.cacheMiB = cacheMiB < 0 ? 2816 : max(64, cacheMiB)
         self.draftName = draft?.lastPathComponent
         let firstPath = strdup(file.path)
         let secondPath = strdup(second.path)
@@ -124,7 +125,9 @@ final class PocketMoEEngine {
         config.capacity = UInt32(self.capacity)
         config.cache_mib = UInt32(self.cacheMiB)
         config.io_workers = 4
-        config.flags = PMOE_METAL | PMOE_PREFETCH
+        config.flags = PMOE_METAL
+        if cacheMiB != 0 { config.flags |= PMOE_PREFETCH }
+        if cacheMiB < 0 { config.flags |= PMOE_AUTO_CACHE }
         config.draft_max = UInt32(min(6, max(0, draftMax)))
         config.first = UnsafePointer(firstPath)
         config.ple = UnsafePointer(secondPath)
@@ -132,14 +135,100 @@ final class PocketMoEEngine {
         config.checkpoint_dir = UnsafePointer(statePath)
         guard let pointer = pmoe_open(&config) else { throw Self.error() }
         handle = pointer
+        memoryObserver = NotificationCenter.default.addObserver(
+            forName: UIApplication.didReceiveMemoryWarningNotification, object: nil, queue: nil
+        ) { [weak self] _ in
+            // Avoid queuing behind the entire decode. The FFI only attempts
+            // the session lock and falls back to an atomic notice if busy.
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                pmoe_memory_pressure(self.handle)
+                appLog("Requested expert cache trim after memory warning", source: "PocketMoE")
+            }
+        }
         if FileManager.default.fileExists(atPath: state.appendingPathComponent("pmoe-state-v1/current.pstate").path),
            pmoe_restore(pointer) != PMOE_OK {
             appLog("Starting a fresh session. \(Self.error().localizedDescription)", source: "PocketMoE")
         }
     }
 
-    deinit { pmoe_close(handle) }
-    func stop() { pmoe_stop(handle) }
+    deinit {
+        if let memoryObserver { NotificationCenter.default.removeObserver(memoryObserver) }
+        pmoe_close(handle)
+    }
+
+    /// Read between turns only. The handle owns the live expert allocations.
+    func cacheReport() -> PmoeCache? {
+        var report = PmoeCache()
+        guard pmoe_cache_status(handle, &report) == PMOE_OK else { return nil }
+        return report
+    }
+    func stop() {
+        probeLock.withLock {
+            requestedProbe = nil
+            pmoe_stop(handle)
+        }
+    }
+
+    /// Cancelling a waiting trial must not interrupt an unrelated chat.
+    func cancelProbe() {
+        probeLock.withLock {
+            requestedProbe = nil
+            if executingProbe { pmoe_stop(handle) }
+        }
+    }
+
+    func compareDecode(copy: Bool, onTrial: @escaping (PocketMoESample) -> Void,
+                       finished: @escaping (String?) -> Void) {
+        let ticket = UUID()
+        let admitted = probeLock.withLock { () -> Bool in
+            guard requestedProbe == nil, !executingProbe else { return false }
+            requestedProbe = ticket
+            return true
+        }
+        guard admitted else {
+            finished("Another test is running.")
+            return
+        }
+        queue.async {
+            let modes = self.draftName == nil ? [false, false] : [false, true, true, false]
+            var issue: String?
+            for (i, adaptive) in modes.enumerated() {
+                let allowed = self.probeLock.withLock { () -> Bool in
+                    guard self.requestedProbe == ticket else { return false }
+                    self.executingProbe = true
+                    return true
+                }
+                guard allowed else { issue = "Stopped."; break }
+                var report = PmoeProbe()
+                let thermal = ProcessInfo.processInfo.thermalState.rawValue
+                let code = pmoe_probe(self.handle,
+                                      adaptive ? PMOE_PROBE_ADAPTIVE : PMOE_PROBE_DIRECT,
+                                      copy ? PMOE_PROBE_COPY : PMOE_PROBE_AGENT, &report)
+                let cancelled = self.probeLock.withLock {
+                    self.executingProbe = false
+                    return self.requestedProbe != ticket
+                }
+                if cancelled || report.stopped != 0 { issue = "Stopped."; break }
+                guard code == PMOE_OK else { issue = Self.error().localizedDescription; break }
+                guard report.generated > 0, report.decode_us > 0 else {
+                    issue = "The model ended the test before generating tokens."
+                    break
+                }
+                let sample = PocketMoESample(trial: i + 1, copy: copy, adaptive: adaptive,
+                                              startThermal: thermal, report: report,
+                                              cache: self.cacheReport())
+                appLog(sample.logLine, source: "PocketMoE")
+                DispatchQueue.main.async { onTrial(sample) }
+            }
+            self.probeLock.withLock {
+                if self.requestedProbe == ticket { self.requestedProbe = nil }
+            }
+            let message = issue
+            DispatchQueue.main.async { finished(message) }
+        }
+    }
+
     func clear() {
         stop()
         queue.sync {
@@ -217,6 +306,7 @@ final class PocketMoEEngine {
         let failure = status < 0 ? Self.error().localizedDescription : nil
         sink.flush(final: true)
         if let failure { appLog(failure, source: "PocketMoE") }
+        let cache = cacheReport()
         if status == PMOE_OK {
             var profile = PmoeProfile()
             if pmoe_profile(handle, &profile) == PMOE_OK {
@@ -239,12 +329,18 @@ final class PocketMoEEngine {
                 }
             }
             // Lookahead is issued by the preceding layer. Compare totals across layers.
-            appLog("cache_mib=\(cacheMiB) demand_loads=\(demandLoads) speculative_loads=\(speculativeLoads) prediction_hits=\(predictionHits)", source: "PocketMoE")
+            if let cache {
+                appLog("expert_resident_mib=\(cache.resident_bytes >> 20) budget_mib=\(cache.budget_bytes >> 20) ceiling_mib=\(cache.max_bytes >> 20) trims=\(cache.trims)", source: "PocketMoE")
+            }
+            appLog("configured_mib=\(cacheMiB) demand_loads=\(demandLoads) speculative_loads=\(speculativeLoads) prediction_hits=\(predictionHits)", source: "PocketMoE")
             let rate = stats.decode_us > 0 ? Double(stats.generated) * 1_000_000 / Double(stats.decode_us) : 0
-            appLog("epoch=\(stats.epoch) cached=\(stats.cached) tokens=\(stats.generated) accepted=\(stats.accepted)/\(stats.proposed) decode_us=\(stats.decode_us) decode_tok_s=\(String(format: "%.2f", rate))", source: "PocketMoE")
+            appLog("epoch=\(stats.epoch) prompt=\(stats.prompt) cached=\(stats.cached) evaluated=\(stats.prompt - min(stats.prompt, stats.cached)) tokens=\(stats.generated) accepted=\(stats.accepted)/\(stats.proposed) decode_us=\(stats.decode_us) decode_tok_s=\(String(format: "%.2f", rate))", source: "PocketMoE")
         }
         let snapshot = stats
-        DispatchQueue.main.async { LocalEngine.shared.publishPocketStats(snapshot) }
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            LocalEngine.shared.publishPocketStats(snapshot, cache: cache, from: self)
+        }
         return LocalEngine.AgentTurnResult(ok: status == PMOE_OK, text: sink.text,
             promptTokens: Int(stats.prompt), cachedTokens: Int(stats.cached),
             generatedTokens: Int(stats.generated), stopped: stats.stopped != 0,
@@ -252,10 +348,12 @@ final class PocketMoEEngine {
     }
 
     func agent(_ prompt: String, maxTokens: Int, emit: @escaping (String) -> Void) -> LocalEngine.AgentTurnResult {
-        queue.sync { evaluate(prompt, maxTokens: maxTokens, compact: false, emit: emit) }
+        cancelProbe()
+        return queue.sync { evaluate(prompt, maxTokens: maxTokens, compact: false, emit: emit) }
     }
 
     func chat(_ prompt: String, maxTokens: Int, emit: @escaping (String) -> Void, done: @escaping () -> Void) {
+        cancelProbe()
         queue.async {
             let result = self.evaluate(prompt, maxTokens: maxTokens, compact: true, emit: emit)
             if let error = result.error { emit(error) }

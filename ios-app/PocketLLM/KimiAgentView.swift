@@ -189,6 +189,15 @@ struct KimiAgentView: View {
                             Text(choice.label).tag(choice.mb)
                         }
                     }
+                    #if POCKETMOE_STANDALONE
+                    if local.usesPocketMoE || standalone {
+                        Text(settings.moeCacheMB == 0
+                             ? "PocketMoE uses a minimal 64 MiB buffer with prefetch off."
+                             : "Auto adjusts the expert cache as the conversation grows. Memory warnings release unused experts before clearing any conversation history.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    #endif
                     VStack(alignment: .leading, spacing: 2) {
                         Text("CPU/GPU Miss Share: \(Int(settings.moeCacheCpuShare * 100))%")
                             .font(.caption)
@@ -401,6 +410,12 @@ struct KimiAgentView: View {
                 VStack(alignment: .leading, spacing: 12) {
                     dashboardHeaderCard
                     telemetryStrip
+                    #if POCKETMOE_STANDALONE
+                    if let engine = local.standalone {
+                        PocketMoEBenchmarkCard(engineID: ObjectIdentifier(engine), agentBusy: agent.isRunning)
+                            .id(ObjectIdentifier(engine))
+                    }
+                    #endif
                     if let err = agent.lastError {
                         Text(err)
                             .font(.footnote)

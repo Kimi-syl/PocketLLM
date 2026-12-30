@@ -471,6 +471,14 @@ final class KimiAgentEngine: ObservableObject {
     private func handleMemoryWarning() {
         refreshMemoryReading()
         KernariumLinuxEngine.shared.quiesceForBackground()
+        #if POCKETMOE_STANDALONE
+        if LocalEngine.shared.usesPocketMoE {
+            // PocketMoE observes the same warning and releases expendable
+            // slots first. Preserve the epoch and its verified token prefix.
+            appendEvent("Memory warning. Trimming PocketMoE expert cache.")
+            return
+        }
+        #endif
         appendEvent("iOS memory warning — auto-compacting & clearing KV cache")
         compactNow(reason: "ios_memory_warning")
     }

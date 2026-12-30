@@ -45,7 +45,7 @@ env:
   # and `mtmd_helper_init_opt_default()`.
   LLAMA_COMMIT: 9835ebd03ce75497e8c6ab04397d1ef4a5c47ebe
   # Standalone Rust + Metal Qwen4/DFlash2 engine pinned to an audited commit SHA.
-  POCKETMOE_COMMIT: f053fc439e06dd21c956149be4db88205fc728d0
+  POCKETMOE_COMMIT: 741e9c8a3498661bd256406d2b9f45d3ab825482
   # Image generation engine. Pinned like llama.cpp so both platforms
   # build the same code.
   # e6370bf093c = upstream "perf: avoid redundant MOSS QKV and value layout
@@ -428,6 +428,7 @@ jobs:
           # @executable_path/Frameworks (the app's rpath). No "Embed Frameworks"
           # build phase exists for it because it is produced outside Xcode, so
           # copy it in here, before the bundle is zipped.
+          plutil -replace PocketMoERevision -string "$POCKETMOE_COMMIT" PocketLLM.app/Info.plist
           mkdir -p PocketLLM.app/Frameworks
           cp "$GITHUB_WORKSPACE/ios-app/sd-libs-device/libsdcpp_ios.dylib" PocketLLM.app/Frameworks/
           for fw in KRuntime_6_18_4K.framework KosmicKrisp.framework MesaEGL.framework MesaGallium.framework; do
