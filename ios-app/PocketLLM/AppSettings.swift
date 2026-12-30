@@ -38,6 +38,7 @@ final class AppSettings: ObservableObject {
         (1536, "1.5 GB (8 GB iPad)"),
         (2048, "2 GB (8–12 GB iPad)"),
         (2560, "2.5 GB (8 GB iPad Max)"),
+        (3072, "3 GB (12+ GB iPad)"),
     ]
 
     @Published var contextSize: Int
@@ -178,7 +179,7 @@ final class AppSettings: ObservableObject {
         autoCompactPct = defaults.object(forKey: Key.autoCompactPct) as? Int ?? 75
         lazyMode = defaults.object(forKey: Key.lazyMode) as? Bool ?? true
         pleOnCpu = defaults.object(forKey: Key.pleOnCpu) as? Bool ?? true
-        moeCacheMB = defaults.object(forKey: Key.moeCacheMB) as? Int ?? 1536
+        moeCacheMB = defaults.object(forKey: Key.moeCacheMB) as? Int ?? -1
         moeCacheCpuShare = defaults.object(forKey: Key.moeCacheCpuShare) as? Double ?? 0.30
         enableDFlash = defaults.object(forKey: Key.enableDFlash) as? Bool ?? true
         draftMax = defaults.object(forKey: Key.draftMax) as? Int ?? 3

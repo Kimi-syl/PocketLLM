@@ -16,9 +16,9 @@ struct ContentView: View {
             ModelsView()
                 .tag(1)
                 .tabItem { Label("Models", systemImage: "square.stack.3d.down.right") }
-            KimiAgentView()
+            KimiAgentView(onOpenChat: { selectedTab = 0 })
                 .tag(2)
-                .tabItem { Label("Agent", systemImage: "cpu") }
+                .tabItem { Label("Agent", systemImage: "gauge.with.dots.needle.67percent") }
             SettingsView()
                 .tag(3)
                 .tabItem { Label("Settings", systemImage: "gearshape") }

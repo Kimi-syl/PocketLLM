@@ -1,12 +1,15 @@
 import SwiftUI
 import PocketLLMKit
 
-/// Unified iPad-adaptive Agent console combining:
-/// - Kimi Harness cache-aware agent (live prefix-cache hits, KV quant, epoch
-///   rollovers, state capsule, Jetsam RAM, SQLite FTS5 history search)
-/// - Experimental Standalone PocketMoE & Qwen4 M2 tuning controls
-/// - Merged AgentKit ToolRouter inspector (`PocketLLMKit.ToolRouter`)
+/// Agent Dashboard for iPad / iOS:
+/// - Live telemetry, State Capsule inspector, SQLite FTS5 history search, and event feed
+/// - PocketMoE & Qwen4 M2 engine tuning, background survival, Kernarium Linux 6.18 VM
+/// - 22-tool configuration & Kotlin ToolRouter inspector
+///
+/// Multi-turn agent prompting and tool calling run directly in the main **Chat** tab.
 struct KimiAgentView: View {
+    var onOpenChat: (() -> Void)? = nil
+
     #if POCKETMOE_STANDALONE
     @AppStorage("settings.standalonePocketMoE") private var standalone = false
     @AppStorage("settings.fixedPocketDraft") private var fixedDraft = false
@@ -21,7 +24,6 @@ struct KimiAgentView: View {
     @ObservedObject private var linux = KernariumLinuxEngine.shared
     @EnvironmentObject var settings: AppSettings
 
-    @State private var taskText = ""
     @State private var searchQuery = ""
     @State private var showHistory = false
     @State private var showTerminal = false
@@ -63,9 +65,19 @@ struct KimiAgentView: View {
                             agent.refreshStatus(sessionId: s.id)
                         } label: {
                             VStack(alignment: .leading, spacing: 2) {
-                                Text(s.title)
-                                    .font(.subheadline.weight(.medium))
-                                    .lineLimit(1)
+                                HStack(spacing: 4) {
+                                    Text(s.title)
+                                        .font(.subheadline.weight(.medium))
+                                        .lineLimit(1)
+                                    if agent.chatSessionId == s.id {
+                                        Text("CHAT")
+                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                            .padding(.horizontal, 4)
+                                            .padding(.vertical, 1)
+                                            .background(Color.accentColor.opacity(0.18), in: Capsule())
+                                            .foregroundStyle(Color.accentColor)
+                                    }
+                                }
                                 Text("epoch \(s.epoch) · rev \(s.capsule_revision) · \(s.status)")
                                     .font(.caption2.monospaced())
                                     .foregroundStyle(.secondary)
@@ -177,6 +189,15 @@ struct KimiAgentView: View {
                             Text(choice.label).tag(choice.mb)
                         }
                     }
+                    #if POCKETMOE_STANDALONE
+                    if local.usesPocketMoE || standalone {
+                        Text(settings.moeCacheMB == 0
+                             ? "PocketMoE uses a minimal 64 MiB buffer with prefetch off."
+                             : "Auto adjusts the expert cache as the conversation grows. Memory warnings release unused experts before clearing any conversation history.")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    #endif
                     VStack(alignment: .leading, spacing: 2) {
                         Text("CPU/GPU Miss Share: \(Int(settings.moeCacheCpuShare * 100))%")
                             .font(.caption)
@@ -374,7 +395,7 @@ struct KimiAgentView: View {
                     .font(.footnote)
                 }
             }
-            .navigationTitle("Agent")
+            .navigationTitle("Agent Dashboard")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {
@@ -387,7 +408,14 @@ struct KimiAgentView: View {
         } detail: {
             ScrollView {
                 VStack(alignment: .leading, spacing: 12) {
+                    dashboardHeaderCard
                     telemetryStrip
+                    #if POCKETMOE_STANDALONE
+                    if let engine = local.standalone {
+                        PocketMoEBenchmarkCard(engineID: ObjectIdentifier(engine), agentBusy: agent.isRunning)
+                            .id(ObjectIdentifier(engine))
+                    }
+                    #endif
                     if let err = agent.lastError {
                         Text(err)
                             .font(.footnote)
@@ -398,14 +426,15 @@ struct KimiAgentView: View {
                     }
                     capsuleCard
                     if showTerminal { miniTerminalCard }
-                    outputCard
-                    composerCard
+                    if agent.isRunning || !agent.liveOutput.isEmpty {
+                        outputCard
+                    }
                     if showHistory { historyCard }
                     eventsCard
                 }
                 .padding()
             }
-            .navigationTitle(agent.status?.title ?? "Cache-Aware Agent")
+            .navigationTitle(agent.status?.title ?? "Agent Dashboard")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItemGroup(placement: .topBarTrailing) {
@@ -563,10 +592,68 @@ struct KimiAgentView: View {
         }
     }
 
+    private var dashboardHeaderCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label(
+                    agent.isRunning ? "Agent Turn Active" : "Agent Dashboard",
+                    systemImage: agent.isRunning ? "bolt.circle.fill" : "gauge.with.dots.needle.67percent"
+                )
+                .font(.headline)
+                .foregroundStyle(agent.isRunning ? Color.green : Color.primary)
+                Spacer()
+                if agent.isRunning {
+                    Button("Stop", role: .destructive) {
+                        agent.stop()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+
+            Text("Multi-turn tool calling now runs directly in the main Chat tab (toggle Agent Tools in Chat). Use this dashboard to monitor live metrics, state capsules, Linux VM, tools, and session history.")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            HStack(spacing: 8) {
+                if let onOpenChat {
+                    Button {
+                        onOpenChat()
+                    } label: {
+                        Label("Open Chat", systemImage: "bubble.left.and.bubble.right.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+
+                if let sid = agent.activeSessionId, agent.chatSessionId != sid {
+                    Button {
+                        agent.chatSessionId = sid
+                        onOpenChat?()
+                    } label: {
+                        Label("Attach Session to Chat", systemImage: "arrow.turn.up.right")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Button("Compact") {
+                    agent.compactNow(reason: "manual")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(agent.activeSessionId == nil || agent.isRunning)
+            }
+        }
+        .padding(12)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
+    }
+
     private var outputCard: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack {
-                Text("Output")
+                Text("Live Agent Stream")
                     .font(.headline)
                 Spacer()
                 if agent.isRunning {
@@ -574,48 +661,10 @@ struct KimiAgentView: View {
                         .scaleEffect(0.8)
                 }
             }
-            Text(agent.liveOutput.isEmpty ? "No active output yet." : agent.liveOutput)
+            Text(agent.liveOutput.isEmpty ? "Idle." : agent.liveOutput)
                 .font(.callout.monospaced())
                 .textSelection(.enabled)
                 .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(12)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
-    }
-
-    private var composerCard: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TextField("Task or follow-up (workspace: Documents/AgentWorkspace)…", text: $taskText, axis: .vertical)
-                .lineLimit(2...5)
-                .textFieldStyle(.roundedBorder)
-            HStack {
-                Button("Run New Task") {
-                    let t = taskText
-                    taskText = ""
-                    agent.runTask(t)
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(agent.isRunning || taskText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                if let sid = agent.activeSessionId {
-                    Button("Resume / Follow-up") {
-                        let t = taskText
-                        taskText = ""
-                        agent.resume(sessionId: sid, followUp: t.isEmpty ? nil : t)
-                    }
-                    .buttonStyle(.bordered)
-                    .disabled(agent.isRunning)
-                }
-
-                Spacer()
-
-                if agent.isRunning {
-                    Button("Stop", role: .destructive) {
-                        agent.stop()
-                    }
-                    .buttonStyle(.bordered)
-                }
-            }
         }
         .padding(12)
         .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))

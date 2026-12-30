@@ -46,16 +46,22 @@ final class LocalEngine: ObservableObject {
 
     private var context: LlamaContext?
     #if POCKETMOE_STANDALONE
-    private var standalone: PocketMoEEngine?
+    private(set) var standalone: PocketMoEEngine?
 
-    func publishPocketStats(_ stats: PmoeStats) {
+    var usesPocketMoE: Bool { standalone != nil }
+    func publishPocketStats(_ stats: PmoeStats, cache: PmoeCache?, from engine: PocketMoEEngine) {
+        guard standalone === engine else { return }
+        if let cache { activeMoeCacheMB = Int(cache.budget_bytes >> 20) }
         lastTTFT = Double(stats.first_token_us) / 1_000_000
         lastTokensPerSecond = stats.decode_us == 0 ? 0 : Double(stats.generated) * 1_000_000 / Double(stats.decode_us)
         lastTokenCount = Int(stats.generated)
         lastCachedTokens = Int(stats.cached)
-        lastDraftAcceptLen = stats.rounds == 0 ? 1 : 1 + Double(stats.accepted) / Double(stats.rounds)
+        // Count direct passes during adaptive cooldown as well as guesses.
+        let passes = stats.generated - min(stats.generated, stats.accepted)
+        lastDraftAcceptLen = passes == 0 ? 1 : Double(stats.generated) / Double(passes)
     }
     func checkpointPocketMoE() { standalone?.checkpointOnExpiration() }
+    func checkpointPocketMoEIfIdle() { standalone?.checkpointIfIdle() }
     #endif
 
     /// YES when a companion mmproj loaded and reported image support. Gate the
@@ -163,13 +169,13 @@ final class LocalEngine: ObservableObject {
                 kvCacheLabel = "Q4_0"
                 usingDFlash = engine.draftName != nil
                 dflashName = engine.draftName
-                activeMoeCacheMB = engine.cacheMiB
+                activeMoeCacheMB = engine.cacheReport().map { Int($0.budget_bytes >> 20) } ?? engine.cacheMiB
                 activeMoeCpuShare = 0
                 activeThreads = 0
                 activeLazyMode = false
                 lastCachedTokens = 0
                 let packedTag = engine.isPacked ? " · Packed .pmoe" : ""
-                state = "\(loadedModelName) · PocketMoE Metal\(packedTag) · ctx \(engine.capacity) · greedy"
+                state = "\(loadedModelName) · PocketMoE Metal\(packedTag) · cache up to \(engine.cacheMiB)M · ctx \(engine.capacity) · greedy"
             } catch {
                 releaseSecurityScope()
                 state = "PocketMoE load failed: \(error.localizedDescription)"

@@ -11,6 +11,7 @@ struct SettingsView: View {
     @EnvironmentObject var speech: PhononTTSEngine
     @EnvironmentObject var localServer: LocalOpenAIServer
     @StateObject private var voiceCloner = VoiceCloneEngine.shared
+    @StateObject private var storage = StorageInspector.shared
     @State private var customTTSURL = ""
     @State private var copiedEndpoint = false
     @State private var ttsTestText = "PocketLLM is running entirely on this device with on-device speech synthesis."
@@ -27,6 +28,7 @@ struct SettingsView: View {
         NavigationStack {
             Form {
                 inferenceSection
+                storageSection
                 localOpenAIServerSection
                 speechSection
                 voiceCloningSection
@@ -103,11 +105,69 @@ struct SettingsView: View {
             Stepper("Threads: \(settings.threads)", value: $settings.threads, in: 1...8)
             Toggle("Metal GPU offload", isOn: $settings.gpuOffload)
 
-            Text("Context length, threads and Metal offload apply when the model is loaded. Experimental PocketMoE, DFlash2 and background agent controls live in the Agent tab.")
+            Text("Context length, threads and Metal offload apply when the model is loaded. Experimental PocketMoE, DFlash2 and background agent controls live in the Agent Dashboard tab.")
                 .font(.footnote)
                 .foregroundStyle(.secondary)
         } header: {
             Text("Inference")
+        }
+    }
+
+    private var storageSection: some View {
+        Section {
+            NavigationLink {
+                StorageInspectorView()
+            } label: {
+                HStack {
+                    Label("Inspect Storage", systemImage: "internaldrive")
+                    Spacer()
+                    if let snap = storage.snapshot {
+                        Text("\(StorageInspector.formatBytes(snap.totalAppBytes)) · \(StorageInspector.formatBytes(snap.deviceAvailableBytes)) free")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    } else {
+                        Text("Tap to scan")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            HStack {
+                Button(role: .destructive) {
+                    Task { await storage.cleanAllSafeCaches() }
+                } label: {
+                    Label(
+                        storage.isCleaning
+                            ? "Cleaning Cache…"
+                            : "Clean Cache" + (storage.snapshot.map { " (\(StorageInspector.formatBytes($0.totalCleanableCacheBytes)))" } ?? ""),
+                        systemImage: "trash"
+                    )
+                }
+                .disabled(storage.isCleaning || (storage.snapshot?.totalCleanableCacheBytes ?? 1) == 0)
+
+                Spacer()
+
+                if storage.isScanning || storage.isCleaning {
+                    ProgressView()
+                }
+            }
+
+            if !storage.lastActionMessage.isEmpty {
+                Text(storage.lastActionMessage)
+                    .font(.caption2.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+        } header: {
+            Text("Storage & Cache")
+        } footer: {
+            Text("Inspect downloaded models, Linux images, audio files, and caches, or safely purge MLX audio/Hub/shader/temp caches without deleting installed models.")
+                .font(.footnote)
+        }
+        .task {
+            if storage.snapshot == nil {
+                await storage.refresh()
+            }
         }
     }
 
