@@ -17,11 +17,11 @@ struct PocketMoESample: Encodable, Identifiable {
     let tokens: [UInt32]
     let tokensPerSecond: Double
 
-    init(trial: Int, copy: Bool, adaptive: Bool, startThermal: Int,
+    init(trial: Int, copy: Bool, adaptive: Bool, history: Bool, startThermal: Int,
          report: PmoeProbe, cache: PmoeCache?) {
         id = trial
         workload = copy ? "json" : "agent"
-        mode = adaptive ? "Adaptive" : "Direct"
+        mode = history ? "History" : (adaptive ? "Adaptive" : "Direct")
         revision = Bundle.main.object(forInfoDictionaryKey: "PocketMoERevision") as? String ?? "local"
         thermalStart = startThermal
         thermalEnd = ProcessInfo.processInfo.thermalState.rawValue
@@ -73,7 +73,7 @@ struct PocketMoEBenchmarkCard: View {
     @State private var samples: [PocketMoESample] = []
     @State private var issue: String?
 
-    private var trials: Int { engine?.draftName == nil ? 2 : 4 }
+    private let trials = 4
     private var report: String {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -111,7 +111,7 @@ struct PocketMoEBenchmarkCard: View {
             .pickerStyle(.segmented)
             .disabled(running)
             Text(engine?.draftName == nil
-                 ? "Runs two direct trials. Load DFlash2 to compare adaptive decoding."
+                 ? "Runs direct, history, history, then direct. History copies repeated prompt text only after Qwen verifies every token. Load DFlash2 to compare adaptive decoding."
                  : "Runs direct, adaptive, adaptive, then direct. Each trial starts with an empty conversation and shares the expert cache.")
                 .font(.caption)
                 .foregroundStyle(.secondary)

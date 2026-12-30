@@ -125,7 +125,7 @@ final class PocketMoEEngine {
         config.capacity = UInt32(self.capacity)
         config.cache_mib = UInt32(self.cacheMiB)
         config.io_workers = 4
-        config.flags = PMOE_METAL
+        config.flags = PMOE_METAL | PMOE_PROMPT_LOOKUP
         if cacheMiB != 0 { config.flags |= PMOE_PREFETCH }
         if cacheMiB < 0 { config.flags |= PMOE_AUTO_CACHE }
         config.draft_max = UInt32(min(6, max(0, draftMax)))
@@ -191,9 +191,13 @@ final class PocketMoEEngine {
             return
         }
         queue.async {
-            let modes = self.draftName == nil ? [false, false] : [false, true, true, false]
+            let modes: [(mode: UInt32, adaptive: Bool, history: Bool)] = self.draftName == nil
+                ? [(PMOE_PROBE_DIRECT, false, false), (PMOE_PROBE_HISTORY, false, true),
+                   (PMOE_PROBE_HISTORY, false, true), (PMOE_PROBE_DIRECT, false, false)]
+                : [(PMOE_PROBE_DIRECT, false, false), (PMOE_PROBE_ADAPTIVE, true, false),
+                   (PMOE_PROBE_ADAPTIVE, true, false), (PMOE_PROBE_DIRECT, false, false)]
             var issue: String?
-            for (i, adaptive) in modes.enumerated() {
+            for (i, trial) in modes.enumerated() {
                 let allowed = self.probeLock.withLock { () -> Bool in
                     guard self.requestedProbe == ticket else { return false }
                     self.executingProbe = true
@@ -202,8 +206,7 @@ final class PocketMoEEngine {
                 guard allowed else { issue = "Stopped."; break }
                 var report = PmoeProbe()
                 let thermal = ProcessInfo.processInfo.thermalState.rawValue
-                let code = pmoe_probe(self.handle,
-                                      adaptive ? PMOE_PROBE_ADAPTIVE : PMOE_PROBE_DIRECT,
+                let code = pmoe_probe(self.handle, trial.mode,
                                       copy ? PMOE_PROBE_COPY : PMOE_PROBE_AGENT, &report)
                 let cancelled = self.probeLock.withLock {
                     self.executingProbe = false
@@ -215,7 +218,8 @@ final class PocketMoEEngine {
                     issue = "The model ended the test before generating tokens."
                     break
                 }
-                let sample = PocketMoESample(trial: i + 1, copy: copy, adaptive: adaptive,
+                let sample = PocketMoESample(trial: i + 1, copy: copy,
+                                              adaptive: trial.adaptive, history: trial.history,
                                               startThermal: thermal, report: report,
                                               cache: self.cacheReport())
                 appLog(sample.logLine, source: "PocketMoE")
